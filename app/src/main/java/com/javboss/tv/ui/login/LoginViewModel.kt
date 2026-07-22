@@ -72,7 +72,7 @@ class LoginViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        private const val DEFAULT_SERVER_URL = "http://192.168.110.123:8655"
+        private const val DEFAULT_SERVER_URL = "http://192.168.1.1:8655"
         private const val DEFAULT_PASSWORD = "admin"
     }
 }
