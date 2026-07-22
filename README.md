@@ -83,4 +83,5 @@ kotlinx.serialization + Coil3 + DataStore。minSdk 26，compileSdk 35。
 
 ## License
 
-待定（作者尚未选择开源协议）。
+[GPL-3.0](LICENSE)，与原项目 JavBoss 保持一致。
+本客户端为独立作品，仅通过 HTTP API 与 JavBoss 服务端通信，不包含其代码。
