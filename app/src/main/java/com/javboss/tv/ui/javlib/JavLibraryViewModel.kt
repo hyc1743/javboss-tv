@@ -8,7 +8,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.javboss.tv.JavBossApp
+import com.javboss.tv.JavFilterRequest
 import com.javboss.tv.data.api.AuthExpiredException
+import com.javboss.tv.data.api.dto.FavoriteGroupDto
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
 import com.javboss.tv.data.api.dto.PrefixDto
@@ -20,12 +22,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
-/** 作品库内的子页签，对齐网页版 JavRoute 的 list/idol/studio/series */
+/** 作品库内的子页签，对齐网页版 JavRoute 的 list/idol/studio/series + 收藏夹 */
 enum class JavSubTab(val label: String) {
     WORKS("作品"),
     IDOLS("演员"),
     STUDIOS("片商"),
     SERIES("系列"),
+    FAVORITES("收藏"),
 }
 
 /** 与网页版一致的 JAV 排序选项（见 web/src/constants/jav.js） */
@@ -77,11 +80,13 @@ data class JavFilterState(
     val studioName: String = "",
     val seriesId: Long? = null,
     val seriesName: String = "",
+    val favoriteGroupId: Long? = null,
+    val favoriteGroupName: String = "",
 ) {
     val sortValue: String get() = if (sortAsc) sort.ascValue else sort.descValue
 
     val hasEntityFilter: Boolean
-        get() = idolId != null || studioId != null || seriesId != null
+        get() = idolId != null || studioId != null || seriesId != null || favoriteGroupId != null
 
     /** 顶栏展示的实体筛选标签，如 "演员：桃乃木香奈" */
     val entityLabel: String
@@ -89,6 +94,7 @@ data class JavFilterState(
             idolId != null -> "演员：$idolName"
             studioId != null -> "片商：$studioName"
             seriesId != null -> "系列：$seriesName"
+            favoriteGroupId != null -> "收藏夹：$favoriteGroupName"
             else -> ""
         }
 }
@@ -118,6 +124,7 @@ data class JavLibUiState(
     val idolPage: EntityPage<IdolDto> = EntityPage(),
     val studioPage: EntityPage<StudioDto> = EntityPage(),
     val seriesPage: EntityPage<SeriesDto> = EntityPage(),
+    val favoritesPage: EntityPage<FavoriteGroupDto> = EntityPage(),
     val idolSearch: String = "",
     val idolSort: IdolSort = IdolSort.WORK,
     val idolSortAsc: Boolean = false,
@@ -166,6 +173,7 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
             solo = f.solo,
             sort = if (f.random) "" else f.sortValue,
             seed = if (f.random) f.seed else null,
+            favoriteGroupId = f.favoriteGroupId,
         )
     }
 
@@ -265,6 +273,7 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
             idolId = null, idolName = "",
             studioId = null, studioName = "",
             seriesId = null, seriesName = "",
+            favoriteGroupId = null, favoriteGroupName = "",
         )
     }
 
@@ -276,7 +285,61 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
             JavSubTab.IDOLS -> if (!uiState.idolPage.loaded) refreshIdols()
             JavSubTab.STUDIOS -> if (!uiState.studioPage.loaded) refreshStudios()
             JavSubTab.SERIES -> if (!uiState.seriesPage.loaded) refreshSeries()
+            // 收藏夹每次进都刷新，保证 count 与详情页的增删同步
+            JavSubTab.FAVORITES -> refreshFavorites()
             JavSubTab.WORKS -> Unit
+        }
+    }
+
+    // ---------------- 收藏夹 ----------------
+
+    fun refreshFavorites() {
+        viewModelScope.launch {
+            uiState = uiState.copy(favoritesPage = uiState.favoritesPage.copy(loading = true))
+            runCatching { container.videoRepository.listJavFavoriteGroups() }
+                .onSuccess { groups ->
+                    uiState = uiState.copy(
+                        favoritesPage = EntityPage(
+                            items = groups,
+                            total = groups.size,
+                            endReached = true,
+                            loaded = true,
+                        ),
+                    )
+                }
+                .onFailure {
+                    uiState = uiState.copy(
+                        favoritesPage = uiState.favoritesPage.copy(loading = false, loaded = true),
+                        sessionExpired = it is AuthExpiredException,
+                    )
+                }
+        }
+    }
+
+    /** 点收藏夹 → 回作品页签按 favorite_group_id 过滤 */
+    fun filterByFavoriteGroup(group: FavoriteGroupDto) {
+        uiState = uiState.copy(subTab = JavSubTab.WORKS)
+        updateFilter {
+            it.copy(
+                favoriteGroupId = group.id, favoriteGroupName = group.name,
+                idolId = null, idolName = "",
+                studioId = null, studioName = "",
+                seriesId = null, seriesName = "",
+            )
+        }
+    }
+
+    /** 应用详情页发来的筛选请求（点标签/演员/片商/系列回筛） */
+    fun applyFilterRequest(req: JavFilterRequest) {
+        uiState = uiState.copy(subTab = JavSubTab.WORKS)
+        updateFilter {
+            it.copy(
+                idolId = req.idolId, idolName = req.idolName,
+                studioId = req.studioId, studioName = req.studioName,
+                seriesId = req.seriesId, seriesName = req.seriesName,
+                favoriteGroupId = null, favoriteGroupName = "",
+                tagIds = req.tagId?.let { id -> setOf(id) } ?: it.tagIds,
+            )
         }
     }
 
@@ -360,6 +423,7 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
                 idolId = idol.id, idolName = idol.displayName,
                 studioId = null, studioName = "",
                 seriesId = null, seriesName = "",
+                favoriteGroupId = null, favoriteGroupName = "",
             )
         }
     }
@@ -427,6 +491,7 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
                 studioId = studio.id, studioName = studio.name,
                 idolId = null, idolName = "",
                 seriesId = null, seriesName = "",
+                favoriteGroupId = null, favoriteGroupName = "",
             )
         }
     }
@@ -494,6 +559,7 @@ class JavLibraryViewModel(app: Application) : AndroidViewModel(app) {
                 seriesId = series.id, seriesName = series.name,
                 idolId = null, idolName = "",
                 studioId = null, studioName = "",
+                favoriteGroupId = null, favoriteGroupName = "",
             )
         }
     }

@@ -3,6 +3,11 @@ package com.javboss.tv.data.api
 import com.javboss.tv.data.SessionManager
 import com.javboss.tv.data.api.dto.ApiErrorResponse
 import com.javboss.tv.data.api.dto.AuthStatusResponse
+import com.javboss.tv.data.api.dto.CreateFavoriteGroupRequest
+import com.javboss.tv.data.api.dto.FavoriteGroupDto
+import com.javboss.tv.data.api.dto.FavoriteGroupListResponse
+import com.javboss.tv.data.api.dto.FavoriteSelectionRequest
+import com.javboss.tv.data.api.dto.FavoriteSelectionResponse
 import com.javboss.tv.data.api.dto.IdolListResponse
 import com.javboss.tv.data.api.dto.JavListResponse
 import com.javboss.tv.data.api.dto.LoginRequest
@@ -25,6 +30,7 @@ import retrofit2.Retrofit
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
@@ -71,6 +77,7 @@ interface JavBossApi {
         @Query("solo") solo: Int = 0,
         @Query("sort") sort: String = "",
         @Query("seed") seed: Long? = null,
+        @Query("favorite_group_id") favoriteGroupId: Long? = null,
     ): JavListResponse
 
     @GET("jav/prefixes")
@@ -103,6 +110,20 @@ interface JavBossApi {
 
     @GET("videos/{id}/screenshots")
     suspend fun listVideoScreenshots(@Path("id") id: Long): ScreenshotListResponse
+
+    // ---- 收藏夹（作品维度，entity=jav） ----
+
+    @GET("jav/jav-favorite-groups")
+    suspend fun listJavFavoriteGroups(): FavoriteGroupListResponse
+
+    @POST("jav/jav-favorite-groups")
+    suspend fun createJavFavoriteGroup(@Body body: CreateFavoriteGroupRequest): FavoriteGroupDto
+
+    @GET("jav/items/{id}/favorite-groups")
+    suspend fun getJavFavoriteSelection(@Path("id") id: Long): FavoriteSelectionResponse
+
+    @PUT("jav/items/{id}/favorite-groups")
+    suspend fun replaceJavFavoriteGroups(@Path("id") id: Long, @Body body: FavoriteSelectionRequest)
 
     @GET("jav/tags")
     suspend fun listJavTags(): List<TagDto>

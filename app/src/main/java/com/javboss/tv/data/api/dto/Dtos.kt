@@ -168,3 +168,33 @@ data class ScreenshotDto(
 data class ScreenshotListResponse(
     val items: List<ScreenshotDto> = emptyList(),
 )
+
+// ---- 收藏夹 ----
+
+@Serializable
+data class FavoriteGroupDto(
+    val id: Long = 0,
+    val name: String = "",
+    @SerialName("sort_order") val sortOrder: Int = 0,
+    val count: Int = 0,
+)
+
+@Serializable
+data class FavoriteGroupListResponse(
+    val items: List<FavoriteGroupDto> = emptyList(),
+)
+
+@Serializable
+data class CreateFavoriteGroupRequest(
+    val name: String,
+)
+
+@Serializable
+data class FavoriteSelectionResponse(
+    @SerialName("selected_group_ids") val selectedGroupIds: List<Long> = emptyList(),
+)
+
+@Serializable
+data class FavoriteSelectionRequest(
+    @SerialName("group_ids") val groupIds: List<Long>,
+)

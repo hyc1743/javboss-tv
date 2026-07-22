@@ -71,6 +71,16 @@ fun JavLibraryScreen(
         return
     }
 
+    // 详情页发起的"回作品库筛选"请求（点标签/演员/片商/系列）
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.javboss.tv.JavBossApp
+    val pendingFilter = app.container.pendingJavFilter.value
+    LaunchedEffect(pendingFilter) {
+        if (pendingFilter != null) {
+            viewModel.applyFilterRequest(pendingFilter)
+            app.container.pendingJavFilter.value = null
+        }
+    }
+
     // 多文件作品：点击后让用户选哪一个文件
     var pickerTarget by remember { mutableStateOf<JavDto?>(null) }
     // 浮层开关
@@ -126,6 +136,7 @@ fun JavLibraryScreen(
                 JavSubTab.IDOLS -> IdolsContent(state, viewModel)
                 JavSubTab.STUDIOS -> StudiosContent(state, viewModel)
                 JavSubTab.SERIES -> SeriesContent(state, viewModel)
+                JavSubTab.FAVORITES -> FavoritesContent(state, viewModel)
             }
         }
 
@@ -135,6 +146,7 @@ fun JavLibraryScreen(
             JavSubTab.IDOLS -> Triple(state.idolSearch, "搜索演员", viewModel::onIdolSearchChange)
             JavSubTab.STUDIOS -> Triple(state.studioSearch, "搜索片商", viewModel::onStudioSearchChange)
             JavSubTab.SERIES -> Triple(state.seriesSearch, "搜索系列", viewModel::onSeriesSearchChange)
+            JavSubTab.FAVORITES -> Triple(state.filter.search, "搜索番号 / 标题", viewModel::onSearchChange)
         }
         SearchOverlay(
             visible = searchOpen,
@@ -332,6 +344,26 @@ private fun StudiosContent(state: JavLibUiState, viewModel: JavLibraryViewModel)
             imageUrl = studio.sampleCode.takeIf { it.isNotBlank() }
                 ?.let { viewModel.coverUrl(it) },
             onClick = { viewModel.filterByStudio(studio) },
+        )
+    }
+}
+
+// ---------------- 收藏夹页签 ----------------
+
+@Composable
+private fun FavoritesContent(state: JavLibUiState, viewModel: JavLibraryViewModel) {
+    EntityGrid(
+        page = state.favoritesPage,
+        pageReader = { viewModel.uiState.favoritesPage },
+        onLoadMore = { /* 收藏夹一次取全量，无需翻页 */ },
+        keyOf = { it.id },
+        columns = 4,
+    ) { group ->
+        EntityCard(
+            title = group.name,
+            subtitle = "${group.count} 部作品",
+            imageUrl = null,
+            onClick = { viewModel.filterByFavoriteGroup(group) },
         )
     }
 }

@@ -7,9 +7,13 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.javboss.tv.JavBossApp
+import com.javboss.tv.JavFilterRequest
 import com.javboss.tv.data.api.AuthExpiredException
+import com.javboss.tv.data.api.dto.FavoriteGroupDto
+import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
 import com.javboss.tv.data.api.dto.ScreenshotDto
+import com.javboss.tv.data.api.dto.TagDto
 import com.javboss.tv.data.api.dto.VideoDto
 import kotlinx.coroutines.launch
 
@@ -24,10 +28,22 @@ data class DetailUiState(
     val sessionExpired: Boolean = false,
 )
 
+data class FavoriteUiState(
+    val groups: List<FavoriteGroupDto> = emptyList(),
+    val selected: Set<Long> = emptySet(),
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+    val saved: Boolean = false,
+)
+
 class DetailViewModel(app: Application) : AndroidViewModel(app) {
     private val container = (app as JavBossApp).container
 
     var uiState by mutableStateOf(DetailUiState())
+        private set
+
+    var favoriteState by mutableStateOf(FavoriteUiState())
         private set
 
     /**
@@ -65,6 +81,101 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
                 uiState = uiState.copy(loading = false, sessionExpired = true)
             } catch (e: Exception) {
                 uiState = uiState.copy(loading = false, error = e.message ?: "加载失败")
+            }
+        }
+    }
+
+    // ---------------- 回作品库筛选 ----------------
+
+    /** 点标签/演员/片商/系列：写入筛选请求，由外层负责返回作品库 */
+    fun requestFilterByTag(tag: TagDto) {
+        container.pendingJavFilter.value = JavFilterRequest(tagId = tag.id)
+    }
+
+    fun requestFilterByIdol(idol: IdolDto) {
+        container.pendingJavFilter.value =
+            JavFilterRequest(idolId = idol.id, idolName = idol.displayName)
+    }
+
+    fun requestFilterByStudio() {
+        val studio = uiState.javMeta?.studio ?: return
+        container.pendingJavFilter.value =
+            JavFilterRequest(studioId = studio.id, studioName = studio.name)
+    }
+
+    fun requestFilterBySeries() {
+        val meta = uiState.javMeta ?: return
+        val sid = meta.seriesId ?: return
+        container.pendingJavFilter.value =
+            JavFilterRequest(seriesId = sid, seriesName = uiState.seriesName)
+    }
+
+    // ---------------- 收藏 ----------------
+
+    /** 打开收藏弹窗时加载：全部收藏夹 + 当前作品的选中状态 */
+    fun loadFavorites() {
+        val javId = uiState.javMeta?.id ?: return
+        viewModelScope.launch {
+            favoriteState = favoriteState.copy(loading = true, error = null, saved = false)
+            try {
+                val groups = container.videoRepository.listJavFavoriteGroups()
+                val selected = container.videoRepository.getJavFavoriteSelection(javId)
+                favoriteState = FavoriteUiState(
+                    groups = groups,
+                    selected = selected.toSet(),
+                    loading = false,
+                )
+            } catch (e: Exception) {
+                favoriteState = favoriteState.copy(
+                    loading = false,
+                    error = e.message ?: "加载收藏夹失败",
+                )
+            }
+        }
+    }
+
+    fun toggleFavoriteGroup(groupId: Long) {
+        val sel = favoriteState.selected
+        favoriteState = favoriteState.copy(
+            selected = if (groupId in sel) sel - groupId else sel + groupId,
+            saved = false,
+        )
+    }
+
+    fun createFavoriteGroup(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val group = container.videoRepository.createJavFavoriteGroup(trimmed)
+                favoriteState = favoriteState.copy(
+                    groups = favoriteState.groups + group,
+                    selected = favoriteState.selected + group.id,
+                    error = null,
+                    saved = false,
+                )
+            } catch (e: Exception) {
+                favoriteState = favoriteState.copy(error = "创建失败：名称可能重复")
+            }
+        }
+    }
+
+    /** 保存选中状态到服务端 */
+    fun saveFavorites() {
+        val javId = uiState.javMeta?.id ?: return
+        viewModelScope.launch {
+            favoriteState = favoriteState.copy(saving = true)
+            try {
+                container.videoRepository.replaceJavFavoriteGroups(
+                    javId,
+                    favoriteState.selected.toList(),
+                )
+                favoriteState = favoriteState.copy(saving = false, saved = true)
+            } catch (e: Exception) {
+                favoriteState = favoriteState.copy(
+                    saving = false,
+                    error = e.message ?: "保存失败",
+                )
             }
         }
     }

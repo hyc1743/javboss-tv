@@ -1,6 +1,7 @@
 package com.javboss.tv
 
 import android.app.Application
+import androidx.compose.runtime.mutableStateOf
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -13,6 +14,20 @@ import com.javboss.tv.data.api.SessionCookieJar
 import kotlinx.coroutines.runBlocking
 
 /**
+ * 详情页 → 作品库的筛选请求（点标签/演员/片商/系列回筛）。
+ * 详情页写入，作品库读取并应用后清空。
+ */
+data class JavFilterRequest(
+    val idolId: Long? = null,
+    val idolName: String = "",
+    val studioId: Long? = null,
+    val studioName: String = "",
+    val seriesId: Long? = null,
+    val seriesName: String = "",
+    val tagId: Long? = null,
+)
+
+/**
  * 手动 DI 容器：学习项目先不用 Hilt，看清依赖组装过程更有价值。
  */
 class AppContainer(context: Application) {
@@ -21,6 +36,9 @@ class AppContainer(context: Application) {
     val apiClient = ApiClient(session, cookieJar)
     val authRepository = AuthRepository(session, apiClient)
     val videoRepository = VideoRepository(apiClient)
+
+    /** 详情页发起的"回作品库筛选"请求 */
+    val pendingJavFilter = mutableStateOf<JavFilterRequest?>(null)
 }
 
 class JavBossApp : Application(), SingletonImageLoader.Factory {

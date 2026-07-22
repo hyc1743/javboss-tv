@@ -1,6 +1,9 @@
 package com.javboss.tv.data
 
 import com.javboss.tv.data.api.ApiClient
+import com.javboss.tv.data.api.dto.CreateFavoriteGroupRequest
+import com.javboss.tv.data.api.dto.FavoriteGroupDto
+import com.javboss.tv.data.api.dto.FavoriteSelectionRequest
 import com.javboss.tv.data.api.dto.IdolListResponse
 import com.javboss.tv.data.api.dto.JavListResponse
 import com.javboss.tv.data.api.dto.PrefixDto
@@ -46,6 +49,7 @@ class VideoRepository(private val apiClient: ApiClient) {
         solo: Boolean = false,
         sort: String = "",
         seed: Long? = null,
+        favoriteGroupId: Long? = null,
     ): JavListResponse =
         apiClient.api().searchJav(
             limit = limit,
@@ -59,6 +63,7 @@ class VideoRepository(private val apiClient: ApiClient) {
             solo = if (solo) 1 else 0,
             sort = sort,
             seed = seed,
+            favoriteGroupId = favoriteGroupId,
         )
 
     suspend fun listJavPrefixes(): List<PrefixDto> =
@@ -81,4 +86,18 @@ class VideoRepository(private val apiClient: ApiClient) {
 
     suspend fun listVideoScreenshots(videoId: Long) =
         runCatching { apiClient.api().listVideoScreenshots(videoId).items }.getOrDefault(emptyList())
+
+    // ---- 收藏夹 ----
+
+    suspend fun listJavFavoriteGroups() =
+        apiClient.api().listJavFavoriteGroups().items
+
+    suspend fun createJavFavoriteGroup(name: String) =
+        apiClient.api().createJavFavoriteGroup(CreateFavoriteGroupRequest(name))
+
+    suspend fun getJavFavoriteSelection(javId: Long) =
+        apiClient.api().getJavFavoriteSelection(javId).selectedGroupIds
+
+    suspend fun replaceJavFavoriteGroups(javId: Long, groupIds: List<Long>) =
+        apiClient.api().replaceJavFavoriteGroups(javId, FavoriteSelectionRequest(groupIds))
 }

@@ -60,6 +60,13 @@ fun HomeScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(1) }
     var searchOpen by remember { mutableStateOf(false) }
 
+    // 详情页发起筛选请求时，确保首页切到作品库页签（请求由 JavLibraryScreen 应用）
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.javboss.tv.JavBossApp
+    val pendingFilter = app.container.pendingJavFilter.value
+    LaunchedEffect(pendingFilter) {
+        if (pendingFilter != null) selectedTab = 1
+    }
+
     Box(Modifier.fillMaxSize()) {
         when (selectedTab) {
             0 -> Column(Modifier.fillMaxSize().padding(horizontal = 40.dp, vertical = 16.dp)) {
