@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV 启动器横幅，建议比例 16:9 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path
+        android:fillColor="#1A1A2E"
+        android:pathData="M0,0h320v180h-320z" />
+    <path
+        android:fillColor="#E94560"
+        android:pathData="M140,60 L200,90 L140,120 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,150 h248 v6 h-248 z" />
+</vector>

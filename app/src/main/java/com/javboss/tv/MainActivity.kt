@@ -1,0 +1,19 @@
+package com.javboss.tv
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import com.javboss.tv.navigation.JavBossNavGraph
+import com.javboss.tv.ui.theme.JavBossTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val app = application as JavBossApp
+        setContent {
+            JavBossTheme {
+                JavBossNavGraph(startWithSession = app.container.session.hasSession)
+            }
+        }
+    }
+}
