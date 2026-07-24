@@ -46,6 +46,17 @@ android {
         }
     }
 
+    // libVLC 会为每种 CPU 架构携带一套原生解码库；发布时按 ABI 拆包，
+    // 电视通常安装 arm64-v8a 包，x86_64 包仅供模拟器。保留 universal 便于通用分发。
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
