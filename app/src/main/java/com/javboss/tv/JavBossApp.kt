@@ -8,9 +8,11 @@ import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.javboss.tv.data.AuthRepository
 import com.javboss.tv.data.SessionManager
+import com.javboss.tv.data.SettingsManager
 import com.javboss.tv.data.VideoRepository
 import com.javboss.tv.data.api.ApiClient
 import com.javboss.tv.data.api.SessionCookieJar
+import com.javboss.tv.data.localproxy.AuthProxy
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -32,10 +34,12 @@ data class JavFilterRequest(
  */
 class AppContainer(context: Application) {
     val session = SessionManager(context)
+    val settings = SettingsManager(context)
     val cookieJar = SessionCookieJar(session)
     val apiClient = ApiClient(session, cookieJar)
     val authRepository = AuthRepository(session, apiClient)
     val videoRepository = VideoRepository(apiClient)
+    val authProxy = AuthProxy(apiClient.okHttpClient, apiClient::absoluteUrl, apiClient::isServerUrl)
 
     /** 详情页发起的"回作品库筛选"请求 */
     val pendingJavFilter = mutableStateOf<JavFilterRequest?>(null)
@@ -52,6 +56,7 @@ class JavBossApp : Application(), SingletonImageLoader.Factory {
         // 恢复上次会话（服务器地址 + Cookie），字节级数据，阻塞读可接受
         runBlocking {
             container.session.restore()
+            container.settings.restore()
             container.cookieJar.restoreFromSession()
         }
     }

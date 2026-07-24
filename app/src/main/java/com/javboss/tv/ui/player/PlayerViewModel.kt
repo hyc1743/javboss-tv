@@ -7,12 +7,16 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.javboss.tv.JavBossApp
+import com.javboss.tv.data.EngineMode
 import kotlinx.coroutines.launch
 
 data class PlayerUiState(
     val urls: List<String> = emptyList(),
     val loading: Boolean = true,
     val error: String? = null,
+    val engineMode: EngineMode = EngineMode.AUTO,
+    val activeEngine: EngineMode = EngineMode.EXO,
+    val fallbackPositionMs: Long = 0,
 )
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -30,7 +34,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 if (urls.isEmpty()) {
                     uiState = PlayerUiState(loading = false, error = "没有可用的播放源")
                 } else {
-                    uiState = PlayerUiState(urls = urls, loading = false)
+                    val mode = container.settings.engineMode
+                    uiState = PlayerUiState(
+                        urls = urls,
+                        loading = false,
+                        engineMode = mode,
+                        activeEngine = if (mode == EngineMode.VLC) EngineMode.VLC else EngineMode.EXO,
+                    )
                     container.videoRepository.reportPlay(videoId)
                 }
             } catch (e: Exception) {
@@ -38,4 +48,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    fun switchToVlc(startPositionMs: Long) {
+        uiState = uiState.copy(activeEngine = EngineMode.VLC, fallbackPositionMs = startPositionMs)
+    }
+
+    fun selectEngineMode(mode: EngineMode, positionMs: Long) {
+        viewModelScope.launch { container.settings.saveEngineMode(mode) }
+        uiState = uiState.copy(
+            engineMode = mode,
+            activeEngine = if (mode == EngineMode.VLC) EngineMode.VLC else EngineMode.EXO,
+            fallbackPositionMs = positionMs,
+        )
+    }
+
+    fun proxyUrl(url: String): String = container.authProxy.proxyUrl(url)
+
+    fun failPlayback(message: String) { uiState = uiState.copy(error = message) }
 }

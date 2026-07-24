@@ -3,223 +3,357 @@ package com.javboss.tv.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.Key as ComposeKey
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
+import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
+import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
+import com.javboss.tv.data.EngineMode
+import kotlinx.coroutines.delay
 
 private const val SEEK_STEP_MS = 10_000L
 private const val SEEK_MAX_STEP_MS = 30_000L
-private const val CONTROLLER_TIMEOUT_MS = 10_000
+private const val CONTROLS_TIMEOUT_MS = 4_000L
 
 /**
- * 播放页（遥控器交互设计）：
- * - 焦点默认在 Compose 层：确认键=播放/暂停，左/右=快退快进 10s，
- *   任意 D-pad 键唤起控制条并把焦点移交给 PlayerView（可操作控制条按钮）
- * - 控制条自动隐藏后，焦点回到 Compose 层
- * - 返回键：控制条显示时先收控制条，再按一次才退出
- * - 播放期间 KEEP_SCREEN_ON 防电视休眠
- *
- * 播放源：优先服务端 preferred 源（direct 直流），报错自动 fallback 到下一个源（HLS）。
- * 视频流请求带登录 Cookie（DefaultHttpDataSource 请求头）。
+ * TV 统一播放页：一套自绘的遥控器控制层驱动 ExoPlayer 或 libVLC。
+ * 保留确认键播放/暂停、左右快进/快退、上下唤起控制区；菜单键或“播放设置”打开引擎面板。
  */
 @Composable
-fun PlayerScreen(
-    videoId: Long,
-    onBack: () -> Unit,
-    viewModel: PlayerViewModel = viewModel(),
-) {
-    val context = LocalContext.current
+fun PlayerScreen(videoId: Long, onBack: () -> Unit, viewModel: PlayerViewModel = viewModel()) {
     val state = viewModel.uiState
-
     LaunchedEffect(videoId) { viewModel.load(videoId) }
 
-    // 当前尝试的播放源下标
-    var sourceIndex by remember { mutableIntStateOf(0) }
-
-    val player = remember {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(
-                mapOf("Cookie" to viewModel.cookieHeader)
-            )
-            .setUserAgent("JavBossTV/0.1")
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(httpFactory))
-            .build()
-    }
-
-    var playerView by remember { mutableStateOf<PlayerView?>(null) }
-    var controllerVisible by remember { mutableStateOf(false) }
-    val boxFocusRequester = remember { FocusRequester() }
-
-    // 进入播放页：Compose 层持焦（才能收到遥控器按键）
-    LaunchedEffect(state.loading) {
-        if (!state.loading && state.error == null) {
-            runCatching { boxFocusRequester.requestFocus() }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { player.release() }
-    }
-
-    // App 退到后台立刻暂停（播放器不保留后台播放能力）
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) player.pause()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // 播放期间保持屏幕常亮
-    val activity = remember(context) { context.findActivity() }
-    DisposableEffect(activity) {
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-    }
-
-    // 返回键：控制条显示时先收控制条，再按一次才退出
-    BackHandler {
-        val pv = playerView
-        if (pv != null && controllerVisible) {
-            pv.hideController()
-            runCatching { boxFocusRequester.requestFocus() }
-        } else {
-            player.stop()
-            onBack()
-        }
-    }
-
-    // 播放源就绪后设置给播放器
-    LaunchedEffect(state.urls, sourceIndex) {
-        if (state.urls.isNotEmpty() && sourceIndex < state.urls.size) {
-            player.setMediaItem(MediaItem.fromUri(state.urls[sourceIndex]))
-            player.prepare()
-            player.playWhenReady = true
-        }
-    }
-
-    // 出错时 fallback 到下一个源
-    LaunchedEffect(state.urls) {
-        player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                if (sourceIndex + 1 < state.urls.size) {
-                    sourceIndex += 1
-                }
-            }
-        })
-    }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .focusRequester(boxFocusRequester)
-            .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val pv = playerView
-                when (event.key) {
-                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                        if (player.isPlaying) player.pause() else player.play()
-                        pv?.showController()
-                        pv?.requestFocus()
-                        true
-                    }
-                    Key.DirectionLeft, Key.DirectionRight -> {
-                        // 长按加速：repeatCount 随长按递增，步长从 10s 逐步涨到 30s/次
-                        val repeat = event.nativeKeyEvent.repeatCount
-                        val dir = if (event.key == Key.DirectionLeft) -1L else 1L
-                        val stepMs = if (repeat == 0) SEEK_STEP_MS
-                        else (SEEK_STEP_MS / 2 * repeat).coerceAtMost(SEEK_MAX_STEP_MS)
-                        val target = player.currentPosition + dir * stepMs
-                        val max = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-                        player.seekTo(target.coerceIn(0, max))
-                        pv?.showController()
-                        true
-                    }
-                    Key.DirectionUp, Key.DirectionDown -> {
-                        // 唤起控制条并移交焦点，让用户操作控制条按钮
-                        pv?.showController()
-                        pv?.requestFocus()
-                        true
-                    }
-                    else -> false
-                }
-            }
-            .focusable(),
-        contentAlignment = Alignment.Center,
-    ) {
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         when {
-            state.loading -> Text("加载播放源…", style = MaterialTheme.typography.bodyLarge)
-            state.error != null -> Text(
-                "无法播放：${state.error}",
-                color = MaterialTheme.colorScheme.error,
-            )
-            else -> AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = true
-                        controllerShowTimeoutMs = CONTROLLER_TIMEOUT_MS
-                        this.player = player
-                        // 控制条显示状态同步 + 自动隐藏后焦点回到 Compose 层
-                        setControllerVisibilityListener(
-                            PlayerView.ControllerVisibilityListener { visibility ->
-                                controllerVisible = visibility == android.view.View.VISIBLE
-                                if (!controllerVisible) {
-                                    runCatching { boxFocusRequester.requestFocus() }
-                                }
-                            },
-                        )
-                        playerView = this
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
+            state.loading -> Text("加载播放源…")
+            state.error != null -> Text("无法播放：${state.error}", color = MaterialTheme.colorScheme.error)
+            else -> UnifiedTvPlayerStage(
+                urls = state.urls,
+                engineMode = state.engineMode,
+                activeEngine = state.activeEngine,
+                autoFallback = state.engineMode == EngineMode.AUTO,
+                startPositionMs = state.fallbackPositionMs,
+                cookieHeader = viewModel.cookieHeader,
+                proxyUrl = viewModel::proxyUrl,
+                onSwitchToVlc = viewModel::switchToVlc,
+                onEngineModeChange = viewModel::selectEngineMode,
+                onAllSourcesFailed = { viewModel.failPlayback("所有播放源均播放失败") },
+                onBack = onBack,
             )
         }
     }
 }
 
+@Composable
+private fun UnifiedTvPlayerStage(
+    urls: List<String>,
+    engineMode: EngineMode,
+    activeEngine: EngineMode,
+    autoFallback: Boolean,
+    startPositionMs: Long,
+    cookieHeader: String,
+    proxyUrl: (String) -> String,
+    onSwitchToVlc: (Long) -> Unit,
+    onEngineModeChange: (EngineMode, Long) -> Unit,
+    onAllSourcesFailed: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val engine = remember(activeEngine) {
+        if (activeEngine == EngineMode.VLC) VlcPlayerEngine(context) else ExoPlayerEngine(context, cookieHeader)
+    }
+    var surfaceReady by remember(activeEngine) { mutableStateOf(activeEngine != EngineMode.VLC) }
+    var sourceIndex by remember(activeEngine) { mutableIntStateOf(0) }
+    var resumePositionMs by remember(activeEngine) { mutableLongStateOf(startPositionMs) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var positionMs by remember { mutableLongStateOf(0) }
+    var durationMs by remember { mutableLongStateOf(0) }
+    var subtitlesAvailable by remember { mutableStateOf(false) }
+    var subtitlesEnabled by remember { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsVersion by remember { mutableIntStateOf(0) }
+    var seekTargetMs by remember { mutableStateOf<Long?>(null) }
+    var seekHintVersion by remember { mutableIntStateOf(0) }
+    var settingsVisible by remember { mutableStateOf(false) }
+    val rootFocus = remember { FocusRequester() }
+
+    DisposableEffect(activeEngine) {
+        engine.onError = {
+            resumePositionMs = engine.positionMs
+            if (sourceIndex + 1 < urls.size) sourceIndex += 1
+            else if (autoFallback && activeEngine != EngineMode.VLC) onSwitchToVlc(engine.positionMs)
+            else onAllSourcesFailed()
+        }
+        onDispose { engine.release() }
+    }
+
+    val activity = remember(context) { context.findActivity() }
+    DisposableEffect(activity) {
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) engine.setPlaying(false) }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    BackHandler {
+        if (settingsVisible) settingsVisible = false else { engine.stop(); onBack() }
+    }
+
+    LaunchedEffect(urls, sourceIndex, activeEngine, surfaceReady) {
+        if (surfaceReady && sourceIndex < urls.size) {
+            engine.play(if (activeEngine == EngineMode.VLC) proxyUrl(urls[sourceIndex]) else urls[sourceIndex], resumePositionMs)
+        }
+    }
+    LaunchedEffect(activeEngine) {
+        while (true) {
+            isPlaying = engine.isPlaying
+            isBuffering = engine.isBuffering
+            positionMs = engine.positionMs
+            durationMs = engine.durationMs
+            subtitlesAvailable = engine.subtitlesAvailable
+            subtitlesEnabled = engine.subtitlesEnabled
+            if (isPlaying && positionMs > 0) resumePositionMs = positionMs
+            delay(500)
+        }
+    }
+    LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
+    LaunchedEffect(controlsVersion, settingsVisible) {
+        if (controlsVisible && !settingsVisible) {
+            delay(CONTROLS_TIMEOUT_MS)
+            controlsVisible = false
+        }
+    }
+    // 等控制条从组合树移除后再请求焦点；同一帧请求会仍落到即将消失的按钮。
+    LaunchedEffect(controlsVisible, settingsVisible) {
+        if (!controlsVisible && !settingsVisible) {
+            withFrameNanos { }
+            runCatching { rootFocus.requestFocus() }
+        }
+    }
+    // 以新的重复按键为准重置提示计时；松开遥控器约一秒后自动收起。
+    LaunchedEffect(seekHintVersion) {
+        if (seekTargetMs != null) {
+            delay(900)
+            seekTargetMs = null
+        }
+    }
+
+    fun showControls() {
+        controlsVisible = true
+        controlsVersion += 1
+    }
+    fun togglePlayback() {
+        engine.setPlaying(!isPlaying)
+        showControls()
+    }
+    fun seekBy(direction: Long, repeat: Int) {
+        // 旧版的分段加速规则：首次 10 秒，长按后逐步增大，单次最大 30 秒。
+        // 目标位置独立保存，避免播放器 500ms 轮询造成每次都从旧进度重新计算。
+        val step = if (repeat == 0) SEEK_STEP_MS
+        else (SEEK_STEP_MS + SEEK_STEP_MS / 2 * (repeat - 1)).coerceAtMost(SEEK_MAX_STEP_MS)
+        val maximum = durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE
+        val target = ((seekTargetMs ?: positionMs) + direction * step).coerceIn(0, maximum)
+        seekTargetMs = target
+        seekHintVersion += 1
+        engine.seekTo(target)
+        showControls()
+    }
+
+    // 让 Activity 的 dispatchKeyEvent 处理 AndroidView 吞掉的遥控器事件。
+    DisposableEffect(settingsVisible, isPlaying, positionMs, durationMs, seekTargetMs) {
+        val handler: (android.view.KeyEvent) -> Boolean = { event ->
+            if (settingsVisible || event.action != android.view.KeyEvent.ACTION_DOWN) {
+                false
+            } else when (event.keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                android.view.KeyEvent.KEYCODE_ENTER,
+                android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> { togglePlayback(); true }
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> { seekBy(-1, event.repeatCount); true }
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> { seekBy(1, event.repeatCount); true }
+                android.view.KeyEvent.KEYCODE_DPAD_UP,
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> { showControls(); true }
+                android.view.KeyEvent.KEYCODE_MENU -> { settingsVisible = true; true }
+                else -> false
+            }
+        }
+        PlayerRemoteControls.handler = handler
+        onDispose {
+            if (PlayerRemoteControls.handler === handler) PlayerRemoteControls.handler = null
+        }
+    }
+
+    Box(
+        Modifier.fillMaxSize().focusRequester(rootFocus).focusablePlayerKeys(
+            settingsOpen = settingsVisible,
+            onTogglePlay = ::togglePlayback,
+            onSeek = ::seekBy,
+            onShowControls = ::showControls,
+            onShowSettings = { settingsVisible = true },
+        ),
+    ) {
+        key(activeEngine) {
+            AndroidView(
+                factory = { ctx -> engine.createView(ctx).also { view ->
+                    // 播放画面只负责渲染；遥控器按键统一由外层 Compose 播放页处理。
+                    view.isFocusable = false
+                    view.isFocusableInTouchMode = false
+                    (view as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    if (activeEngine == EngineMode.VLC) findSurfaceView(view)?.holder?.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                        override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+                    })
+                } },
+                modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
+            )
+        }
+        if (isBuffering && !controlsVisible) Text("加载中…", modifier = Modifier.align(Alignment.Center))
+        seekTargetMs?.let { target ->
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .background(Color.Black.copy(alpha = 0.7f))
+                    .padding(horizontal = 34.dp, vertical = 18.dp),
+            ) {
+                Text("${formatTime(target)} / ${formatTime(durationMs)}", style = MaterialTheme.typography.titleLarge)
+            }
+        }
+        if (controlsVisible) TvControls(
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            activeEngine = activeEngine,
+            onTogglePlay = { engine.setPlaying(!isPlaying); showControls() },
+            onOpenSettings = { settingsVisible = true },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+    if (settingsVisible) TvPlayerSettingsDialog(
+        engineMode = engineMode,
+        activeEngine = activeEngine,
+        decoderStatus = engine.decoderStatus,
+        subtitlesAvailable = subtitlesAvailable,
+        subtitlesEnabled = subtitlesEnabled,
+        onEngineModeChange = { mode -> settingsVisible = false; onEngineModeChange(mode, positionMs) },
+        onSubtitleChange = engine::setSubtitlesEnabled,
+        onDismiss = { settingsVisible = false; runCatching { rootFocus.requestFocus() } },
+    )
+}
+
+private fun Modifier.focusablePlayerKeys(
+    settingsOpen: Boolean,
+    onTogglePlay: () -> Unit,
+    onSeek: (Long, Int) -> Unit,
+    onShowControls: () -> Unit,
+    onShowSettings: () -> Unit,
+): Modifier = onPreviewKeyEvent { event ->
+    if (settingsOpen || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+    when (event.key) {
+        ComposeKey.DirectionCenter, ComposeKey.Enter, ComposeKey.NumPadEnter -> { onTogglePlay(); true }
+        ComposeKey.DirectionLeft -> { onSeek(-1, event.nativeKeyEvent.repeatCount); true }
+        ComposeKey.DirectionRight -> { onSeek(1, event.nativeKeyEvent.repeatCount); true }
+        ComposeKey.DirectionUp, ComposeKey.DirectionDown -> { onShowControls(); true }
+        ComposeKey.Menu -> { onShowSettings(); true }
+        else -> false
+    }
+}
+
+@Composable
+private fun TvControls(isPlaying: Boolean, positionMs: Long, durationMs: Long, activeEngine: EngineMode, onTogglePlay: () -> Unit, onOpenSettings: () -> Unit, modifier: Modifier) {
+    Box(modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.78f))) {
+        Row(Modifier.padding(horizontal = 32.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            Button(onClick = onTogglePlay) { Text(if (isPlaying) "暂停" else "播放") }
+            Text("${formatTime(positionMs)} / ${formatTime(durationMs)}", modifier = Modifier.weight(1f))
+            Text(if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer")
+            Button(onClick = onOpenSettings) { Text("播放设置") }
+        }
+    }
+}
+
+@Composable
+private fun TvPlayerSettingsDialog(engineMode: EngineMode, activeEngine: EngineMode, decoderStatus: String, subtitlesAvailable: Boolean, subtitlesEnabled: Boolean, onEngineModeChange: (EngineMode) -> Unit, onSubtitleChange: (Boolean) -> Unit, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.width(560.dp), shape = MaterialTheme.shapes.large) {
+            Column(Modifier.background(Color.Black.copy(alpha = 0.92f)).padding(28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("播放设置", style = MaterialTheme.typography.titleLarge)
+                EngineMode.entries.forEach { mode -> Button(onClick = { onEngineModeChange(mode) }) { Text("${mode.label}　${mode.description}") } }
+                Button(onClick = { onSubtitleChange(!subtitlesEnabled) }, enabled = subtitlesAvailable) {
+                    Text(if (subtitlesAvailable) "字幕：${if (subtitlesEnabled) "显示" else "关闭"}" else "当前视频没有可用字幕")
+                }
+                Text("当前引擎：${if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"}")
+                Text("解码状态：$decoderStatus")
+                Button(onClick = onDismiss) { Text("关闭") }
+            }
+        }
+    }
+}
+
+private fun formatTime(milliseconds: Long): String {
+    if (milliseconds <= 0) return "0:00"
+    val seconds = milliseconds / 1000
+    return if (seconds >= 3600) "%d:%02d:%02d".format(seconds / 3600, (seconds / 60) % 60, seconds % 60)
+    else "%d:%02d".format(seconds / 60, seconds % 60)
+}
+
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun findSurfaceView(view: View): SurfaceView? = when (view) {
+    is SurfaceView -> view
+    is ViewGroup -> (0 until view.childCount).asSequence().mapNotNull { findSurfaceView(view.getChildAt(it)) }.firstOrNull()
     else -> null
 }
