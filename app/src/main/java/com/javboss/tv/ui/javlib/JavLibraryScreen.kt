@@ -62,6 +62,7 @@ fun JavLibraryScreen(
     onMainTabChange: (Int) -> Unit,
     onOpenVideo: (Long, String?) -> Unit,
     onSessionExpired: () -> Unit,
+    onLogout: () -> Unit,
     viewModel: JavLibraryViewModel = viewModel(),
 ) {
     val state = viewModel.uiState
@@ -107,6 +108,7 @@ fun JavLibraryScreen(
                 onTagClick = if (isWorks) ({ tagOpen = true }) else null,
                 onPrefixClick = if (isWorks) ({ prefixOpen = true }) else null,
                 onSortClick = if (isWorks || isIdols) ({ sortOpen = true }) else null,
+                onLogout = onLogout,
             )
 
             // 实体筛选指示（从演员/片商/系列点进来时）

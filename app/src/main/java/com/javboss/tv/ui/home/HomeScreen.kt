@@ -46,6 +46,7 @@ import com.javboss.tv.ui.javlib.JavLibraryScreen
 fun HomeScreen(
     onVideoClick: (Long, String?) -> Unit,
     onSessionExpired: () -> Unit,
+    onLogout: () -> Unit,
     viewModel: HomeViewModel = viewModel(),
 ) {
     val state = viewModel.uiState
@@ -74,6 +75,7 @@ fun HomeScreen(
                     mainTab = 0,
                     onMainTabChange = { selectedTab = it },
                     onSearchClick = { searchOpen = true },
+                    onLogout = onLogout,
                 )
                 VideoWall(
                     state = state,
@@ -86,6 +88,7 @@ fun HomeScreen(
                 onMainTabChange = { selectedTab = it },
                 onOpenVideo = onVideoClick,
                 onSessionExpired = onSessionExpired,
+                onLogout = onLogout,
             )
         }
 

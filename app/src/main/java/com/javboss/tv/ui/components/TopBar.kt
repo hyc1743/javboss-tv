@@ -17,7 +17,7 @@ import androidx.tv.material3.Text
 
 /**
  * 统一顶排（参考网页版 TopBar 的单排排布）：
- * [⇄ 页面切换] JavBoss  🔍 [作品 演员 片商 系列] 🎲 🏷 番 ⇅
+ * [⇄ 页面切换] JavBoss  🔍 [作品 演员 片商 系列] 🎲 🏷 番 ⇅ ⏻
  *
  * 每个功能按钮都是可选的（传 null 则不渲染），
  * 视频墙页只显示前三个，作品库页显示全部。
@@ -36,6 +36,7 @@ fun JavBossTopBar(
     onTagClick: (() -> Unit)? = null,
     onPrefixClick: (() -> Unit)? = null,
     onSortClick: (() -> Unit)? = null,
+    onLogout: (() -> Unit)? = null,
 ) {
     Row(
         // 窄屏（手机/小电视）下按钮可能超出宽度，横向可滚保证全部可达
@@ -75,5 +76,6 @@ fun JavBossTopBar(
         if (onTagClick != null) FilterChip("🏷 标签", false, onTagClick)
         if (onPrefixClick != null) FilterChip("番号", false, onPrefixClick)
         if (onSortClick != null) FilterChip("⇅ 排序", false, onSortClick)
+        if (onLogout != null) FilterChip("⏻ 退出", false, onLogout)
     }
 }
