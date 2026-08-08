@@ -37,6 +37,13 @@ android {
     }
 
     buildTypes {
+        // 本机调试包复用发布签名，避免 debug/release 交替安装时被系统视为不同应用。
+        // keystore 不入库；未配置 keystore 的其他开发者仍使用默认 debug 签名。
+        debug {
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
