@@ -13,16 +13,23 @@ import com.javboss.tv.data.api.dto.FavoriteGroupDto
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
 import com.javboss.tv.data.api.dto.ScreenshotDto
+import com.javboss.tv.data.api.dto.SeriesDto
 import com.javboss.tv.data.api.dto.TagDto
 import com.javboss.tv.data.api.dto.VideoDto
 import kotlinx.coroutines.launch
 
 data class DetailUiState(
     val video: VideoDto? = null,
-    /** 通过 /jav?search=<code> 精确匹配拿到的完整元数据（含片商/标签/演员） */
+    val selectedVideoId: Long = 0,
+    val selectedLocationId: Long = 0,
+    /** 通过 /jav/items/{id}（旧版回退 /jav?search=<code>）获取的完整元数据 */
     val javMeta: JavDto? = null,
-    val seriesName: String = "",
+    val series: SeriesDto? = null,
     val screenshots: List<ScreenshotDto> = emptyList(),
+    val resolvingSamples: Boolean = false,
+    val sampleError: String? = null,
+    val savingRating: Boolean = false,
+    val ratingError: String? = null,
     val loading: Boolean = true,
     val error: String? = null,
     val sessionExpired: Boolean = false,
@@ -46,32 +53,42 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
     var favoriteState by mutableStateOf(FavoriteUiState())
         private set
 
-    /**
-     * @param javCode 从列表页带过来的番号；/videos/{id} 详情不内嵌 JAV 元数据，
-     *   需要用它搜索 /jav 精确匹配出完整条目（对齐网页版 JavDetailModal 的数据源）
-     */
-    fun load(videoId: Long, javCode: String?) {
+    fun load(videoId: Long, javCode: String?, javId: Long = 0L, locationId: Long = 0L) {
         viewModelScope.launch {
-            uiState = uiState.copy(loading = true, error = null)
+            uiState = uiState.copy(
+                loading = true,
+                error = null,
+                selectedVideoId = videoId,
+                selectedLocationId = locationId,
+                sampleError = null,
+                ratingError = null,
+            )
             try {
                 val video = container.videoRepository.getVideo(videoId)
-                uiState = uiState.copy(video = video)
+                val resolvedLocationId = locationId.takeIf { it > 0 } ?: video.locationId
+                uiState = uiState.copy(
+                    video = video,
+                    selectedVideoId = video.id,
+                    selectedLocationId = resolvedLocationId,
+                )
 
-                // 完整 JAV 元数据
+                // 完整 JAV 元数据：优先使用上游 v2.x 的 GET /jav/items/{id}，失败时回退 /jav?search=<code>
+                val targetJavId = javId.takeIf { it > 0 } ?: video.jav?.id ?: video.javId ?: 0L
                 val code = javCode ?: video.jav?.code
-                if (!code.isNullOrBlank()) {
-                    val meta = runCatching {
-                        container.videoRepository.searchJavs(limit = 5, offset = 0, search = code)
-                            .items.firstOrNull { it.code.equals(code, ignoreCase = true) }
-                    }.getOrNull()
-                    uiState = uiState.copy(javMeta = meta)
+                val meta: JavDto? = when {
+                    targetJavId > 0 -> container.videoRepository.getJavItem(targetJavId)
+                        ?: code?.takeIf { it.isNotBlank() }?.let { lookupJavByCode(it) }
+                    !code.isNullOrBlank() -> lookupJavByCode(code)
+                    else -> null
+                }
+                uiState = uiState.copy(javMeta = meta)
 
-                    // 系列名（/jav 列表项只有 series_id，需要单独取）
-                    val sid = meta?.seriesId
-                    if (sid != null && sid > 0) {
-                        val series = container.videoRepository.getJavSeries(sid)
-                        if (series != null) uiState = uiState.copy(seriesName = series.name)
-                    }
+                // 系列信息：新版已内嵌在 jav.series，仅当缺失时再请求 /jav/series/{id}
+                val series = meta?.series ?: meta?.seriesId?.takeIf { it > 0 }?.let { sid ->
+                    container.videoRepository.getJavSeries(sid)
+                }
+                if (series != null) {
+                    uiState = uiState.copy(series = series)
                 }
 
                 // 视频截图
@@ -85,6 +102,71 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun lookupJavByCode(code: String): JavDto? =
+        runCatching {
+            container.videoRepository.searchJavs(limit = 5, offset = 0, search = code)
+                .items.firstOrNull { it.code.equals(code, ignoreCase = true) }
+        }.getOrNull()
+
+    fun selectVideoFile(video: VideoDto) {
+        uiState = uiState.copy(
+            selectedVideoId = video.id,
+            selectedLocationId = video.locationId,
+        )
+        viewModelScope.launch {
+            val shots = container.videoRepository.listVideoScreenshots(video.id)
+            uiState = uiState.copy(screenshots = shots)
+        }
+    }
+
+    // ---------------- 喜爱度评分 ----------------
+
+    fun updateFavoriteRating(rating: Double) {
+        val javId = uiState.javMeta?.id ?: return
+        viewModelScope.launch {
+            uiState = uiState.copy(savingRating = true, ratingError = null)
+            runCatching { container.videoRepository.updateJavFavoriteRating(javId, rating) }
+                .onSuccess { updated ->
+                    uiState = uiState.copy(
+                        javMeta = updated,
+                        series = updated.series ?: uiState.series,
+                        savingRating = false,
+                    )
+                }
+                .onFailure { err ->
+                    uiState = uiState.copy(
+                        savingRating = false,
+                        ratingError = err.message ?: "保存评分失败",
+                        sessionExpired = err is AuthExpiredException,
+                    )
+                }
+        }
+    }
+
+    // ---------------- 官方样品图 ----------------
+
+    fun resolveSampleImages() {
+        val jav = uiState.javMeta ?: return
+        if (uiState.resolvingSamples) return
+        viewModelScope.launch {
+            uiState = uiState.copy(resolvingSamples = true, sampleError = null)
+            runCatching { container.videoRepository.resolveJavSampleImages(jav.id) }
+                .onSuccess { images ->
+                    uiState = uiState.copy(
+                        javMeta = uiState.javMeta?.copy(sampleImages = images),
+                        resolvingSamples = false,
+                    )
+                }
+                .onFailure { err ->
+                    uiState = uiState.copy(
+                        resolvingSamples = false,
+                        sampleError = err.message ?: "加载样品图失败",
+                        sessionExpired = err is AuthExpiredException,
+                    )
+                }
+        }
+    }
+
     // ---------------- 回作品库筛选 ----------------
 
     /** 点标签/演员/片商/系列：写入筛选请求，由外层负责返回作品库 */
@@ -92,9 +174,9 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
         container.pendingJavFilter.value = JavFilterRequest(tagId = tag.id)
     }
 
-    fun requestFilterByIdol(idol: IdolDto) {
+    fun requestFilterByIdol(idol: IdolDto, preferChinese: Boolean) {
         container.pendingJavFilter.value =
-            JavFilterRequest(idolId = idol.id, idolName = idol.displayName)
+            JavFilterRequest(idolId = idol.id, idolName = idol.displayName(preferChinese))
     }
 
     fun requestFilterByStudio() {
@@ -103,11 +185,12 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
             JavFilterRequest(studioId = studio.id, studioName = studio.name)
     }
 
-    fun requestFilterBySeries() {
+    fun requestFilterBySeries(preferZh: Boolean) {
         val meta = uiState.javMeta ?: return
-        val sid = meta.seriesId ?: return
+        val sid = meta.seriesId ?: uiState.series?.id ?: return
+        val name = uiState.series?.displayName(preferZh) ?: ""
         container.pendingJavFilter.value =
-            JavFilterRequest(seriesId = sid, seriesName = uiState.seriesName)
+            JavFilterRequest(seriesId = sid, seriesName = name)
     }
 
     // ---------------- 收藏 ----------------
@@ -190,5 +273,6 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
     fun screenshotUrl(videoId: Long, name: String): String =
         container.apiClient.videoScreenshotUrl(videoId, name)
 
-    fun idolCoverUrl(code: String): String = container.apiClient.javCoverUrl(code)
+    fun sampleImageUrl(javId: Long, index: Int, variant: String = "thumbnail"): String =
+        container.apiClient.javSampleImageUrl(javId, index, variant)
 }

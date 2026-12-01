@@ -52,7 +52,7 @@ fun LoginScreen(
             value = state.serverUrl,
             onValueChange = viewModel::onServerUrlChange,
             label = "服务器地址",
-            placeholder = "http://192.168.1.10:17654",
+            placeholder = "http://192.168.1.10:8655",
             keyboardType = KeyboardType.Uri,
             imeAction = ImeAction.Next,
             modifier = Modifier.width(420.dp),

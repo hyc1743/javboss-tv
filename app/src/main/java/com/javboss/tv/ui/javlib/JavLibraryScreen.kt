@@ -1,6 +1,7 @@
 package com.javboss.tv.ui.javlib
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +37,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -41,10 +45,14 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import com.javboss.tv.JavBossApp
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
 import com.javboss.tv.ui.components.FilterChip
+import com.javboss.tv.ui.components.FormatUtils
+import com.javboss.tv.ui.components.IdolFilterOverlay
 import com.javboss.tv.ui.components.JavBossTopBar
+import com.javboss.tv.ui.components.JavFilterOverlay
 import com.javboss.tv.ui.components.PrefixPickerOverlay
 import com.javboss.tv.ui.components.SearchOverlay
 import com.javboss.tv.ui.components.SortChoice
@@ -52,15 +60,15 @@ import com.javboss.tv.ui.components.SortPickerOverlay
 import com.javboss.tv.ui.components.TagPickerOverlay
 
 /**
- * 作品库（JAV 库）：子页签对齐网页版 JavRoute — 作品/演员/片商/系列。
- * 筛选交互对齐网页版：搜索/标签/番号/排序均为按钮触发的弹出卡片，
- * 不再是常驻标签栏。
+ * 作品库（JAV 库）：子页签对齐网页版 JavRoute — 作品/演员/片商/系列/收藏。
+ * 适配 JavBoss v2.1.6+：支持影片类型/演员人数/喜爱度/演员身材筛选、联动筛选计数、
+ * 标签分类、中文译名、四类收藏夹与封面竖图裁剪位置。
  */
 @Composable
 fun JavLibraryScreen(
     mainTab: Int,
     onMainTabChange: (Int) -> Unit,
-    onOpenVideo: (Long, String?) -> Unit,
+    onOpenVideo: (videoId: Long, code: String?, javId: Long, locationId: Long) -> Unit,
     onSessionExpired: () -> Unit,
     onLogout: () -> Unit,
     viewModel: JavLibraryViewModel = viewModel(),
@@ -72,8 +80,8 @@ fun JavLibraryScreen(
         return
     }
 
-    // 详情页发起的"回作品库筛选"请求（点标签/演员/片商/系列）
-    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.javboss.tv.JavBossApp
+    val app = LocalContext.current.applicationContext as JavBossApp
+    val serverConfig = app.container.serverConfig.value
     val pendingFilter = app.container.pendingJavFilter.value
     LaunchedEffect(pendingFilter) {
         if (pendingFilter != null) {
@@ -86,6 +94,8 @@ fun JavLibraryScreen(
     var pickerTarget by remember { mutableStateOf<JavDto?>(null) }
     // 浮层开关
     var searchOpen by remember { mutableStateOf(false) }
+    var filterOpen by remember { mutableStateOf(false) }
+    var idolFilterOpen by remember { mutableStateOf(false) }
     var tagOpen by remember { mutableStateOf(false) }
     var prefixOpen by remember { mutableStateOf(false) }
     var sortOpen by remember { mutableStateOf(false) }
@@ -105,21 +115,92 @@ fun JavLibraryScreen(
                 onSubTabChange = { viewModel.selectSubTab(JavSubTab.entries[it]) },
                 randomActive = state.filter.random,
                 onRandomClick = if (isWorks) viewModel::toggleRandom else null,
+                filterActive = when {
+                    isWorks -> state.filter.hasAdvancedFilter
+                    isIdols -> state.idolProfileFilter.activeCount > 0
+                    else -> false
+                },
+                filterLabel = when {
+                    isIdols && state.idolProfileFilter.activeCount > 0 -> "筛选(${state.idolProfileFilter.activeCount})"
+                    else -> "筛选"
+                },
+                onFilterClick = when {
+                    isWorks -> ({ filterOpen = true })
+                    isIdols -> ({ idolFilterOpen = true })
+                    else -> null
+                },
+                tagActive = state.filter.tagIds.isNotEmpty(),
                 onTagClick = if (isWorks) ({ tagOpen = true }) else null,
+                prefixActive = state.filter.prefix.isNotBlank(),
                 onPrefixClick = if (isWorks) ({ prefixOpen = true }) else null,
                 onSortClick = if (isWorks || isIdols) ({ sortOpen = true }) else null,
                 onLogout = onLogout,
             )
 
-            // 实体筛选指示（从演员/片商/系列点进来时）
-            if (isWorks && state.filter.hasEntityFilter) {
+            // 当前生效的筛选条件指示条（点击单个即可清除）
+            if (isWorks && state.filter.hasAnyFilterChips) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.filter.hasEntityFilter) {
+                        FilterChip("${state.filter.entityLabel} ✕", true, viewModel::clearEntityFilter)
+                    }
+                    if (state.filter.prefix.isNotBlank()) {
+                        FilterChip("番号：${state.filter.prefix} ✕", true, { viewModel.selectPrefix(state.filter.prefix) })
+                    }
+                    if (state.filter.movieType.isNotBlank()) {
+                        FilterChip("类型：${state.filter.movieTypeLabel} ✕", true, { viewModel.selectMovieType("") })
+                    }
+                    if (state.filter.actorCounts.isNotEmpty()) {
+                        val label = state.filter.actorCounts.sorted().joinToString("/") {
+                            if (it == 0) "无演员" else "${it}人"
+                        }
+                        FilterChip("人数：$label ✕", true, viewModel::clearActorCounts)
+                    }
+                    state.filter.favoriteRatingMin?.let { minRating ->
+                        FilterChip(
+                            "评分：≥${FormatUtils.formatRating(minRating)}★ ✕",
+                            true,
+                            { viewModel.selectMinFavoriteRating(null) },
+                        )
+                    }
+                    if (state.filter.tagIds.isNotEmpty()) {
+                        FilterChip("已选标签 ${state.filter.tagIds.size} 个 ✕", true, viewModel::clearTags)
+                    }
+                }
+            }
+
+            if (isIdols && (state.idolFavoriteGroupId != null || state.idolProfileFilter.activeCount > 0)) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.idolFavoriteGroupId != null) {
+                        FilterChip("收藏夹：${state.idolFavoriteGroupName} ✕", true, viewModel::clearIdolFavoriteGroup)
+                    }
+                    if (state.idolProfileFilter.activeCount > 0) {
+                        FilterChip(
+                            "身材条件 (${state.idolProfileFilter.activeCount}) ✕",
+                            true,
+                            viewModel::clearIdolProfileFilter,
+                        )
+                    }
+                }
+            }
+
+            if (state.subTab == JavSubTab.STUDIOS && state.studioFavoriteGroupId != null) {
                 Spacer(Modifier.height(10.dp))
                 Row {
-                    FilterChip(
-                        text = "${state.filter.entityLabel} ✕",
-                        selected = true,
-                        onClick = viewModel::clearEntityFilter,
-                    )
+                    FilterChip("收藏夹：${state.studioFavoriteGroupName} ✕", true, viewModel::clearStudioFavoriteGroup)
+                }
+            }
+
+            if (state.subTab == JavSubTab.SERIES && state.seriesFavoriteGroupId != null) {
+                Spacer(Modifier.height(10.dp))
+                Row {
+                    FilterChip("收藏夹：${state.seriesFavoriteGroupName} ✕", true, viewModel::clearSeriesFavoriteGroup)
                 }
             }
 
@@ -127,28 +208,40 @@ fun JavLibraryScreen(
                 JavSubTab.WORKS -> WorksContent(
                     state = state,
                     viewModel = viewModel,
+                    preferZhTitle = serverConfig.titleTranslationEnabled,
                     onJavClick = { jav ->
                         when {
                             jav.videos.isEmpty() -> Unit
-                            jav.videos.size == 1 -> onOpenVideo(jav.videos.first().id, jav.code)
+                            jav.videos.size == 1 -> {
+                                val v = jav.videos.first()
+                                onOpenVideo(v.id, jav.code, jav.id, v.locationId)
+                            }
                             else -> pickerTarget = jav
                         }
                     },
                 )
-                JavSubTab.IDOLS -> IdolsContent(state, viewModel)
+                JavSubTab.IDOLS -> IdolsContent(
+                    state = state,
+                    viewModel = viewModel,
+                    preferChinese = serverConfig.idolPreferChineseName,
+                )
                 JavSubTab.STUDIOS -> StudiosContent(state, viewModel)
-                JavSubTab.SERIES -> SeriesContent(state, viewModel)
+                JavSubTab.SERIES -> SeriesContent(
+                    state = state,
+                    viewModel = viewModel,
+                    preferZhName = serverConfig.seriesTranslationEnabled,
+                )
                 JavSubTab.FAVORITES -> FavoritesContent(state, viewModel)
             }
         }
 
         // ---- 浮层 ----
         val (searchValue, searchPlaceholder, onSearchChange) = when (state.subTab) {
-            JavSubTab.WORKS -> Triple(state.filter.search, "搜索番号 / 标题", viewModel::onSearchChange)
+            JavSubTab.WORKS -> Triple(state.filter.search, "搜索番号 / 标题 / 译名", viewModel::onSearchChange)
             JavSubTab.IDOLS -> Triple(state.idolSearch, "搜索演员", viewModel::onIdolSearchChange)
             JavSubTab.STUDIOS -> Triple(state.studioSearch, "搜索片商", viewModel::onStudioSearchChange)
             JavSubTab.SERIES -> Triple(state.seriesSearch, "搜索系列", viewModel::onSeriesSearchChange)
-            JavSubTab.FAVORITES -> Triple(state.filter.search, "搜索番号 / 标题", viewModel::onSearchChange)
+            JavSubTab.FAVORITES -> Triple(state.filter.search, "搜索番号 / 标题 / 译名", viewModel::onSearchChange)
         }
         SearchOverlay(
             visible = searchOpen,
@@ -158,9 +251,31 @@ fun JavLibraryScreen(
             onDismiss = { searchOpen = false },
         )
 
+        JavFilterOverlay(
+            visible = filterOpen && isWorks,
+            movieType = state.filter.movieType,
+            actorCounts = state.filter.actorCounts,
+            favoriteRatingMin = state.filter.favoriteRatingMin,
+            onSelectMovieType = viewModel::selectMovieType,
+            onToggleActorCount = viewModel::toggleActorCount,
+            onSelectMinRating = viewModel::selectMinFavoriteRating,
+            onClearAll = viewModel::clearAdvancedFilters,
+            onDismiss = { filterOpen = false },
+        )
+
+        IdolFilterOverlay(
+            visible = idolFilterOpen && isIdols,
+            filter = state.idolProfileFilter,
+            onChange = viewModel::updateIdolProfileFilter,
+            onClearAll = viewModel::clearIdolProfileFilter,
+            onDismiss = { idolFilterOpen = false },
+        )
+
         TagPickerOverlay(
             visible = tagOpen,
             tags = state.tags,
+            categories = state.tagCategories,
+            preferSimplified = serverConfig.tagShowSimplified,
             selectedIds = state.filter.tagIds,
             onToggle = viewModel::toggleTag,
             onClearAll = viewModel::clearTags,
@@ -224,7 +339,7 @@ fun JavLibraryScreen(
                     jav.videos.forEach { video ->
                         TextButton(onClick = {
                             pickerTarget = null
-                            onOpenVideo(video.id, jav.code)
+                            onOpenVideo(video.id, jav.code, jav.id, video.locationId)
                         }) {
                             androidx.compose.material3.Text(video.filename)
                         }
@@ -246,11 +361,10 @@ fun JavLibraryScreen(
 private fun WorksContent(
     state: JavLibUiState,
     viewModel: JavLibraryViewModel,
+    preferZhTitle: Boolean,
     onJavClick: (JavDto) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
-    // 注意：必须在 derivedStateOf 内部读 viewModel.uiState（快照状态），
-    // 否则闭包捕获的是首次组合时的旧实例，瀑布流永远不会触发
     val shouldLoadMore by remember {
         derivedStateOf {
             val s = viewModel.uiState
@@ -274,12 +388,10 @@ private fun WorksContent(
         }
         else -> {
             val focusRequester = remember { FocusRequester() }
-            // 从详情页返回：滚回并聚焦到之前点开的卡片
             LaunchedEffect(state.items.size) {
                 val idx = viewModel.pendingFocusIndex
                 if (idx >= 0 && state.items.size > idx) {
                     gridState.scrollToItem(idx)
-                    // 等两帧确保目标卡片完成布局再要焦点
                     withFrameNanos { }
                     withFrameNanos { }
                     runCatching { focusRequester.requestFocus() }
@@ -297,6 +409,7 @@ private fun WorksContent(
                 itemsIndexed(state.items, key = { _, j -> j.id }) { index, jav ->
                     JavCard(
                         jav = jav,
+                        preferZhTitle = preferZhTitle,
                         imageUrl = viewModel.coverUrl(jav.code),
                         onClick = {
                             viewModel.pendingFocusIndex = index
@@ -314,7 +427,11 @@ private fun WorksContent(
 // ---------------- 演员页签 ----------------
 
 @Composable
-private fun IdolsContent(state: JavLibUiState, viewModel: JavLibraryViewModel) {
+private fun IdolsContent(
+    state: JavLibUiState,
+    viewModel: JavLibraryViewModel,
+    preferChinese: Boolean,
+) {
     EntityGrid(
         page = state.idolPage,
         pageReader = { viewModel.uiState.idolPage },
@@ -323,8 +440,9 @@ private fun IdolsContent(state: JavLibUiState, viewModel: JavLibraryViewModel) {
     ) { idol ->
         IdolCard(
             idol = idol,
+            preferChinese = preferChinese,
             imageUrl = viewModel.idolCoverUrl(idol),
-            onClick = { viewModel.filterByIdol(idol) },
+            onClick = { viewModel.filterByIdol(idol, preferChinese) },
         )
     }
 }
@@ -354,26 +472,42 @@ private fun StudiosContent(state: JavLibUiState, viewModel: JavLibraryViewModel)
 
 @Composable
 private fun FavoritesContent(state: JavLibUiState, viewModel: JavLibraryViewModel) {
-    EntityGrid(
-        page = state.favoritesPage,
-        pageReader = { viewModel.uiState.favoritesPage },
-        onLoadMore = { /* 收藏夹一次取全量，无需翻页 */ },
-        keyOf = { it.id },
-        columns = 4,
-    ) { group ->
-        EntityCard(
-            title = group.name,
-            subtitle = "${group.count} 部作品",
-            imageUrl = null,
-            onClick = { viewModel.filterByFavoriteGroup(group) },
-        )
+    Column(Modifier.fillMaxSize()) {
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FavoriteEntityType.entries.forEach { entityType ->
+                FilterChip(
+                    text = entityType.label,
+                    selected = state.favoriteEntityType == entityType,
+                    onClick = { viewModel.selectFavoriteEntityType(entityType) },
+                )
+            }
+        }
+        EntityGrid(
+            page = state.favoritesPage,
+            pageReader = { viewModel.uiState.favoritesPage },
+            onLoadMore = { /* 收藏夹一次取全量，无需翻页 */ },
+            keyOf = { "${state.favoriteEntityType.apiEntity}_${it.id}" },
+            columns = 4,
+        ) { group ->
+            EntityCard(
+                title = group.name,
+                subtitle = "${group.count} ${state.favoriteEntityType.unitLabel}",
+                imageUrl = null,
+                onClick = { viewModel.openFavoriteGroup(group) },
+            )
+        }
     }
 }
 
 // ---------------- 系列页签 ----------------
 
 @Composable
-private fun SeriesContent(state: JavLibUiState, viewModel: JavLibraryViewModel) {
+private fun SeriesContent(
+    state: JavLibUiState,
+    viewModel: JavLibraryViewModel,
+    preferZhName: Boolean,
+) {
     EntityGrid(
         page = state.seriesPage,
         pageReader = { viewModel.uiState.seriesPage },
@@ -381,22 +515,19 @@ private fun SeriesContent(state: JavLibUiState, viewModel: JavLibraryViewModel) 
         keyOf = { it.id },
         columns = 4,
     ) { series ->
+        val studioPrefix = series.studioName.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
         EntityCard(
-            title = series.name,
-            subtitle = "${series.studioName} · ${series.workCount} 部",
+            title = series.displayName(preferZhName),
+            subtitle = "$studioPrefix${series.workCount} 部",
             imageUrl = series.sampleCode.takeIf { it.isNotBlank() }
                 ?.let { viewModel.coverUrl(it) },
-            onClick = { viewModel.filterBySeries(series) },
+            onClick = { viewModel.filterBySeries(series, preferZhName) },
         )
     }
 }
 
 // ---------------- 共用组件 ----------------
 
-/**
- * 实体列表通用网格：加载态/空态/瀑布翻页。
- * pageReader 必须在 derivedStateOf 内调用（读快照状态），避免闭包捕获旧实例。
- */
 @Composable
 private fun <T> EntityGrid(
     page: EntityPage<T>,
@@ -443,38 +574,88 @@ private fun <T> EntityGrid(
 @Composable
 private fun JavCard(
     jav: JavDto,
+    preferZhTitle: Boolean,
     imageUrl: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val ratingText = FormatUtils.formatRating(jav.favoriteRating)
+    val watchText = FormatUtils.formatWatchTime(jav.watchedMs)
+
     Card(onClick = onClick, modifier = modifier.fillMaxWidth()) {
         Box {
             AsyncImage(
                 model = imageUrl,
                 contentDescription = jav.code,
                 contentScale = ContentScale.Crop,
+                alignment = FormatUtils.javCoverAlignment(jav.coverCropPosition),
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(2f / 3f),
             )
+            // 右上角评分/观看时长微标
+            if (ratingText.isNotEmpty() || watchText.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (ratingText.isNotEmpty()) {
+                        Text(
+                            "★$ratingText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFFD166),
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
+                    if (watchText.isNotEmpty()) {
+                        Text(
+                            watchText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
                         )
                     )
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        jav.code,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFE94560),
+                    )
+                    if (jav.isUncensored == true) {
+                        Text(
+                            "无码",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier
+                                .background(Color(0xFF8B2942), RoundedCornerShape(3.dp))
+                                .padding(horizontal = 3.dp, vertical = 1.dp),
+                        )
+                    }
+                }
                 Text(
-                    jav.code,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color(0xFFE94560),
-                )
-                Text(
-                    jav.title,
+                    jav.displayTitle(preferZhTitle),
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -487,16 +668,25 @@ private fun JavCard(
 @Composable
 private fun IdolCard(
     idol: IdolDto,
+    preferChinese: Boolean,
     imageUrl: String?,
     onClick: () -> Unit,
 ) {
+    val name = idol.displayName(preferChinese)
+    val metaSummary = buildList {
+        add("${idol.workCount} 部")
+        idol.heightCm?.takeIf { it > 0 }?.let { add("${it}cm") }
+        FormatUtils.formatCup(idol.cup).takeIf { it.isNotEmpty() }?.let { add("${it}杯") }
+    }.joinToString(" · ")
+
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column {
             if (imageUrl != null) {
                 AsyncImage(
                     model = imageUrl,
-                    contentDescription = idol.displayName,
+                    contentDescription = name,
                     contentScale = ContentScale.Crop,
+                    alignment = FormatUtils.idolCoverAlignment(idol.coverCropLeft),
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(2f / 3f),
@@ -509,27 +699,29 @@ private fun IdolCard(
                         .background(Color(0xFF2A2A3A)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(idol.displayName.take(1), style = MaterialTheme.typography.headlineLarge)
+                    Text(name.take(1), style = MaterialTheme.typography.headlineLarge)
                 }
             }
             Column(Modifier.padding(8.dp)) {
                 Text(
-                    idol.displayName,
+                    name,
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "${idol.workCount} 部作品",
+                    metaSummary,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
     }
 }
 
-/** 片商/系列通用卡片：样例封面 + 标题 + 副标题 */
+/** 片商/系列/收藏夹通用卡片：样例封面 + 标题 + 副标题 */
 @Composable
 private fun EntityCard(
     title: String,

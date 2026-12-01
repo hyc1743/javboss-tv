@@ -17,10 +17,9 @@ import androidx.tv.material3.Text
 
 /**
  * 统一顶排（参考网页版 TopBar 的单排排布）：
- * [⇄ 页面切换] JavBoss  🔍 [作品 演员 片商 系列] 🎲 🏷 番 ⇅ ⏻
+ * [⇄ 页面切换] JavBoss  🔍 [子页签] 🎲 筛选/目录/标签/番号/隐藏JAV/排序 ⏻
  *
- * 每个功能按钮都是可选的（传 null 则不渲染），
- * 视频墙页只显示前三个，作品库页显示全部。
+ * 每个功能按钮都是可选的（传 null 则不渲染），按页面与子页签灵活组合。
  */
 @Composable
 fun JavBossTopBar(
@@ -33,7 +32,16 @@ fun JavBossTopBar(
     onSubTabChange: (Int) -> Unit = {},
     randomActive: Boolean = false,
     onRandomClick: (() -> Unit)? = null,
+    filterActive: Boolean = false,
+    filterLabel: String = "筛选",
+    onFilterClick: (() -> Unit)? = null,
+    directoryActive: Boolean = false,
+    onDirectoryClick: (() -> Unit)? = null,
+    hideJavActive: Boolean = false,
+    onHideJavToggle: (() -> Unit)? = null,
+    tagActive: Boolean = false,
     onTagClick: (() -> Unit)? = null,
+    prefixActive: Boolean = false,
     onPrefixClick: (() -> Unit)? = null,
     onSortClick: (() -> Unit)? = null,
     onLogout: (() -> Unit)? = null,
@@ -71,10 +79,13 @@ fun JavBossTopBar(
             FilterChip(label, selectedSubTab == index, { onSubTabChange(index) })
         }
 
-        // 功能按钮（仅作品库作品页签显示）
+        // 功能按钮
         if (onRandomClick != null) FilterChip("🎲", randomActive, onRandomClick)
-        if (onTagClick != null) FilterChip("🏷 标签", false, onTagClick)
-        if (onPrefixClick != null) FilterChip("番号", false, onPrefixClick)
+        if (onDirectoryClick != null) FilterChip("📁 目录", directoryActive, onDirectoryClick)
+        if (onHideJavToggle != null) FilterChip("隐藏JAV", hideJavActive, onHideJavToggle)
+        if (onFilterClick != null) FilterChip(filterLabel, filterActive, onFilterClick)
+        if (onTagClick != null) FilterChip("🏷 标签", tagActive, onTagClick)
+        if (onPrefixClick != null) FilterChip("番号", prefixActive, onPrefixClick)
         if (onSortClick != null) FilterChip("⇅ 排序", false, onSortClick)
         if (onLogout != null) FilterChip("⏻ 退出", false, onLogout)
     }

@@ -12,6 +12,7 @@ import com.javboss.tv.data.SettingsManager
 import com.javboss.tv.data.VideoRepository
 import com.javboss.tv.data.api.ApiClient
 import com.javboss.tv.data.api.SessionCookieJar
+import com.javboss.tv.data.api.dto.ServerConfig
 import com.javboss.tv.data.localproxy.AuthProxy
 import kotlinx.coroutines.runBlocking
 
@@ -43,6 +44,13 @@ class AppContainer(context: Application) {
 
     /** 详情页发起的"回作品库筛选"请求 */
     val pendingJavFilter = mutableStateOf<JavFilterRequest?>(null)
+
+    /** 服务端全局配置缓存（翻译开关、标签简繁、演员中文名偏好等） */
+    val serverConfig = mutableStateOf(ServerConfig())
+
+    suspend fun refreshServerConfig() {
+        videoRepository.getServerConfig()?.let { serverConfig.value = it }
+    }
 }
 
 class JavBossApp : Application(), SingletonImageLoader.Factory {

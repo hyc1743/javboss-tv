@@ -42,7 +42,7 @@ class LoginViewModel(app: Application) : AndroidViewModel(app) {
     fun login(onSuccess: () -> Unit) {
         val url = uiState.serverUrl.trim()
         if (url.isBlank()) {
-            uiState = uiState.copy(error = "请填写服务器地址，例如 http://192.168.1.10:17654")
+            uiState = uiState.copy(error = "请填写服务器地址，例如 http://192.168.1.10:8655")
             return
         }
         if (uiState.password.isBlank()) {

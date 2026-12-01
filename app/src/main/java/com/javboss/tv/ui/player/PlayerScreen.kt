@@ -10,7 +10,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,30 +59,38 @@ import kotlinx.coroutines.delay
 private const val SEEK_STEP_MS = 10_000L
 private const val SEEK_MAX_STEP_MS = 30_000L
 private const val CONTROLS_TIMEOUT_MS = 4_000L
+private const val WATCH_TIME_FLUSH_INTERVAL_MS = 10_000L
 
 /**
  * TV 统一播放页：一套自绘的遥控器控制层驱动 ExoPlayer 或 libVLC。
- * 保留确认键播放/暂停、左右快进/快退、上下唤起控制区；菜单键或“播放设置”打开引擎面板。
+ * 适配 JavBoss v2.1.6+：支持 location_id 播放、观看时长会话上报、服务端字幕自动/手动获取与偏移调整。
  */
 @Composable
-fun PlayerScreen(videoId: Long, onBack: () -> Unit, viewModel: PlayerViewModel = viewModel()) {
+fun PlayerScreen(
+    videoId: Long,
+    locationId: Long = 0L,
+    onBack: () -> Unit,
+    viewModel: PlayerViewModel = viewModel(),
+) {
     val state = viewModel.uiState
-    LaunchedEffect(videoId) { viewModel.load(videoId) }
+    LaunchedEffect(videoId, locationId) { viewModel.load(videoId, locationId) }
 
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         when {
             state.loading -> Text("加载播放源…")
             state.error != null -> Text("无法播放：${state.error}", color = MaterialTheme.colorScheme.error)
             else -> UnifiedTvPlayerStage(
-                urls = state.urls,
-                engineMode = state.engineMode,
-                activeEngine = state.activeEngine,
-                autoFallback = state.engineMode == EngineMode.AUTO,
-                startPositionMs = state.fallbackPositionMs,
+                state = state,
                 cookieHeader = viewModel.cookieHeader,
                 proxyUrl = viewModel::proxyUrl,
+                onPlayingChanged = viewModel::onPlayingStateChanged,
+                onFlushWatchTime = viewModel::flushWatchTime,
                 onSwitchToVlc = viewModel::switchToVlc,
                 onEngineModeChange = viewModel::selectEngineMode,
+                onPersistSubtitleEnabled = viewModel::persistSubtitleEnabled,
+                onManualLoadSubtitle = { viewModel.loadServerSubtitle(manual = true) },
+                onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
+                onResetSubtitleOffset = viewModel::resetSubtitleOffset,
                 onAllSourcesFailed = { viewModel.failPlayback("所有播放源均播放失败") },
                 onBack = onBack,
             )
@@ -93,18 +100,26 @@ fun PlayerScreen(videoId: Long, onBack: () -> Unit, viewModel: PlayerViewModel =
 
 @Composable
 private fun UnifiedTvPlayerStage(
-    urls: List<String>,
-    engineMode: EngineMode,
-    activeEngine: EngineMode,
-    autoFallback: Boolean,
-    startPositionMs: Long,
+    state: PlayerUiState,
     cookieHeader: String,
     proxyUrl: (String) -> String,
+    onPlayingChanged: (Boolean) -> Unit,
+    onFlushWatchTime: () -> Unit,
     onSwitchToVlc: (Long) -> Unit,
     onEngineModeChange: (EngineMode, Long) -> Unit,
+    onPersistSubtitleEnabled: (Boolean) -> Unit,
+    onManualLoadSubtitle: () -> Unit,
+    onAdjustSubtitleOffset: (Long, PlayerEngine) -> Unit,
+    onResetSubtitleOffset: (PlayerEngine) -> Unit,
     onAllSourcesFailed: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val urls = state.urls
+    val engineMode = state.engineMode
+    val activeEngine = state.activeEngine
+    val autoFallback = engineMode == EngineMode.AUTO
+    val startPositionMs = state.fallbackPositionMs
+
     val context = LocalContext.current
     val engine = remember(activeEngine) {
         if (activeEngine == EngineMode.VLC) VlcPlayerEngine(context) else ExoPlayerEngine(context, cookieHeader)
@@ -117,22 +132,29 @@ private fun UnifiedTvPlayerStage(
     var positionMs by remember { mutableLongStateOf(0) }
     var durationMs by remember { mutableLongStateOf(0) }
     var subtitlesAvailable by remember { mutableStateOf(false) }
-    var subtitlesEnabled by remember { mutableStateOf(false) }
+    var subtitlesEnabled by remember { mutableStateOf(state.subtitleEnabledDefault) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsVersion by remember { mutableIntStateOf(0) }
     var seekTargetMs by remember { mutableStateOf<Long?>(null) }
     var seekHintVersion by remember { mutableIntStateOf(0) }
     var settingsVisible by remember { mutableStateOf(false) }
+    var appliedSubtitleVersion by remember(activeEngine) { mutableIntStateOf(0) }
     val rootFocus = remember { FocusRequester() }
 
     DisposableEffect(activeEngine) {
         engine.onError = {
+            onPlayingChanged(false)
+            onFlushWatchTime()
             resumePositionMs = engine.positionMs
             if (sourceIndex + 1 < urls.size) sourceIndex += 1
             else if (autoFallback && activeEngine != EngineMode.VLC) onSwitchToVlc(engine.positionMs)
             else onAllSourcesFailed()
         }
-        onDispose { engine.release() }
+        onDispose {
+            onPlayingChanged(false)
+            onFlushWatchTime()
+            engine.release()
+        }
     }
 
     val activity = remember(context) { context.findActivity() }
@@ -142,31 +164,78 @@ private fun UnifiedTvPlayerStage(
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) engine.setPlaying(false) }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                engine.setPlaying(false)
+                onPlayingChanged(false)
+                onFlushWatchTime()
+            }
+        }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     BackHandler {
-        if (settingsVisible) settingsVisible = false else { engine.stop(); onBack() }
+        if (settingsVisible) settingsVisible = false
+        else {
+            onPlayingChanged(false)
+            onFlushWatchTime()
+            engine.stop()
+            onBack()
+        }
     }
 
     LaunchedEffect(urls, sourceIndex, activeEngine, surfaceReady) {
         if (surfaceReady && sourceIndex < urls.size) {
-            engine.play(if (activeEngine == EngineMode.VLC) proxyUrl(urls[sourceIndex]) else urls[sourceIndex], resumePositionMs)
+            val initialSub = state.externalSubtitle
+            if (initialSub != null) appliedSubtitleVersion = state.subtitleVersion
+            engine.play(
+                url = if (activeEngine == EngineMode.VLC) proxyUrl(urls[sourceIndex]) else urls[sourceIndex],
+                startPositionMs = resumePositionMs,
+                externalSubtitle = initialSub,
+                subtitlesEnabled = state.subtitleEnabledDefault,
+            )
         }
     }
+
+    // 异步服务端字幕到达或偏移刷新后附加到当前引擎
+    LaunchedEffect(state.subtitleVersion, activeEngine, surfaceReady) {
+        val sub = state.externalSubtitle
+        if (surfaceReady && sub != null && state.subtitleVersion != appliedSubtitleVersion) {
+            appliedSubtitleVersion = state.subtitleVersion
+            engine.attachExternalSubtitle(sub, state.subtitleEnabledDefault)
+        }
+    }
+
+    // 播放状态轮询 + 观看时长同步
     LaunchedEffect(activeEngine) {
+        var lastPlaying = false
         while (true) {
-            isPlaying = engine.isPlaying
+            val playingNow = engine.isPlaying
+            isPlaying = playingNow
             isBuffering = engine.isBuffering
             positionMs = engine.positionMs
             durationMs = engine.durationMs
             subtitlesAvailable = engine.subtitlesAvailable
             subtitlesEnabled = engine.subtitlesEnabled
-            if (isPlaying && positionMs > 0) resumePositionMs = positionMs
+            if (playingNow != lastPlaying) {
+                onPlayingChanged(playingNow)
+                if (!playingNow) onFlushWatchTime()
+                lastPlaying = playingNow
+            }
+            if (playingNow && positionMs > 0) resumePositionMs = positionMs
             delay(500)
         }
     }
+
+    // 启动时立即建会话（基线从 0 开始），随后每 10 秒定期上报观看时长检查点
+    LaunchedEffect(activeEngine) {
+        onFlushWatchTime()
+        while (true) {
+            delay(WATCH_TIME_FLUSH_INTERVAL_MS)
+            onFlushWatchTime()
+        }
+    }
+
     LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
     LaunchedEffect(controlsVersion, settingsVisible) {
         if (controlsVisible && !settingsVisible) {
@@ -198,8 +267,6 @@ private fun UnifiedTvPlayerStage(
         showControls()
     }
     fun seekBy(direction: Long, repeat: Int) {
-        // 旧版的分段加速规则：首次 10 秒，长按后逐步增大，单次最大 30 秒。
-        // 目标位置独立保存，避免播放器 500ms 轮询造成每次都从旧进度重新计算。
         val step = if (repeat == 0) SEEK_STEP_MS
         else (SEEK_STEP_MS + SEEK_STEP_MS / 2 * (repeat - 1)).coerceAtMost(SEEK_MAX_STEP_MS)
         val maximum = durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE
@@ -244,17 +311,20 @@ private fun UnifiedTvPlayerStage(
     ) {
         key(activeEngine) {
             AndroidView(
-                factory = { ctx -> engine.createView(ctx).also { view ->
-                    // 播放画面只负责渲染；遥控器按键统一由外层 Compose 播放页处理。
-                    view.isFocusable = false
-                    view.isFocusableInTouchMode = false
-                    (view as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    if (activeEngine == EngineMode.VLC) findSurfaceView(view)?.holder?.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-                        override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
-                    })
-                } },
+                factory = { ctx ->
+                    engine.createView(ctx).also { view ->
+                        view.isFocusable = false
+                        view.isFocusableInTouchMode = false
+                        (view as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                        if (activeEngine == EngineMode.VLC) findSurfaceView(view)?.holder?.addCallback(
+                            object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
+                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+                            }
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
             )
         }
@@ -283,10 +353,21 @@ private fun UnifiedTvPlayerStage(
         engineMode = engineMode,
         activeEngine = activeEngine,
         decoderStatus = engine.decoderStatus,
+        videoCodec = state.videoCodec,
+        audioCodec = state.audioCodec,
         subtitlesAvailable = subtitlesAvailable,
         subtitlesEnabled = subtitlesEnabled,
+        subtitleStatusText = state.subtitleStatusText,
+        subtitleLoading = state.subtitleLoading,
+        subtitleOffsetMs = state.subtitleOffsetMs,
         onEngineModeChange = { mode -> settingsVisible = false; onEngineModeChange(mode, positionMs) },
-        onSubtitleChange = engine::setSubtitlesEnabled,
+        onSubtitleChange = { enabled ->
+            engine.setSubtitlesEnabled(enabled)
+            onPersistSubtitleEnabled(enabled)
+        },
+        onManualLoadSubtitle = onManualLoadSubtitle,
+        onAdjustSubtitleOffset = { delta -> onAdjustSubtitleOffset(delta, engine) },
+        onResetSubtitleOffset = { onResetSubtitleOffset(engine) },
         onDismiss = { settingsVisible = false; runCatching { rootFocus.requestFocus() } },
     )
 }
@@ -310,9 +391,21 @@ private fun Modifier.focusablePlayerKeys(
 }
 
 @Composable
-private fun TvControls(isPlaying: Boolean, positionMs: Long, durationMs: Long, activeEngine: EngineMode, onTogglePlay: () -> Unit, onOpenSettings: () -> Unit, modifier: Modifier) {
+private fun TvControls(
+    isPlaying: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    activeEngine: EngineMode,
+    onTogglePlay: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier,
+) {
     Box(modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.78f))) {
-        Row(Modifier.padding(horizontal = 32.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+        Row(
+            Modifier.padding(horizontal = 32.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
             Button(onClick = onTogglePlay) { Text(if (isPlaying) "暂停" else "播放") }
             Text("${formatTime(positionMs)} / ${formatTime(durationMs)}", modifier = Modifier.weight(1f))
             Text(if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer")
@@ -322,17 +415,75 @@ private fun TvControls(isPlaying: Boolean, positionMs: Long, durationMs: Long, a
 }
 
 @Composable
-private fun TvPlayerSettingsDialog(engineMode: EngineMode, activeEngine: EngineMode, decoderStatus: String, subtitlesAvailable: Boolean, subtitlesEnabled: Boolean, onEngineModeChange: (EngineMode) -> Unit, onSubtitleChange: (Boolean) -> Unit, onDismiss: () -> Unit) {
+private fun TvPlayerSettingsDialog(
+    engineMode: EngineMode,
+    activeEngine: EngineMode,
+    decoderStatus: String,
+    videoCodec: String,
+    audioCodec: String,
+    subtitlesAvailable: Boolean,
+    subtitlesEnabled: Boolean,
+    subtitleStatusText: String,
+    subtitleLoading: Boolean,
+    subtitleOffsetMs: Long,
+    onEngineModeChange: (EngineMode) -> Unit,
+    onSubtitleChange: (Boolean) -> Unit,
+    onManualLoadSubtitle: () -> Unit,
+    onAdjustSubtitleOffset: (Long) -> Unit,
+    onResetSubtitleOffset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val codecInfo = listOf(videoCodec, audioCodec).filter { it.isNotBlank() }.joinToString(" / ")
+    val offsetSec = subtitleOffsetMs / 1000.0
+    val offsetLabel = if (subtitleOffsetMs == 0L) "0.0s" else "%+.1fs".format(offsetSec)
+
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(modifier = Modifier.width(560.dp), shape = MaterialTheme.shapes.large) {
-            Column(Modifier.background(Color.Black.copy(alpha = 0.92f)).padding(28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Surface(modifier = Modifier.width(620.dp), shape = MaterialTheme.shapes.large) {
+            Column(
+                Modifier.background(Color.Black.copy(alpha = 0.94f)).padding(28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text("播放设置", style = MaterialTheme.typography.titleLarge)
-                EngineMode.entries.forEach { mode -> Button(onClick = { onEngineModeChange(mode) }) { Text("${mode.label}　${mode.description}") } }
-                Button(onClick = { onSubtitleChange(!subtitlesEnabled) }, enabled = subtitlesAvailable) {
-                    Text(if (subtitlesAvailable) "字幕：${if (subtitlesEnabled) "显示" else "关闭"}" else "当前视频没有可用字幕")
+                EngineMode.entries.forEach { mode ->
+                    val prefix = if (mode == engineMode) "✓ " else ""
+                    Button(onClick = { onEngineModeChange(mode) }) {
+                        Text("$prefix${mode.label}　${mode.description}")
+                    }
                 }
-                Text("当前引擎：${if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"}")
-                Text("解码状态：$decoderStatus")
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { onSubtitleChange(!subtitlesEnabled) },
+                        enabled = subtitlesAvailable,
+                    ) {
+                        Text(if (subtitlesAvailable) "字幕：${if (subtitlesEnabled) "开启" else "关闭"}" else "无可用字幕")
+                    }
+                    Button(
+                        onClick = onManualLoadSubtitle,
+                        enabled = !subtitleLoading,
+                    ) {
+                        Text(if (subtitleLoading) "搜索中…" else "搜索/下载字幕")
+                    }
+                }
+                if (subtitlesAvailable) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("字幕偏移：$offsetLabel")
+                        Button(onClick = { onAdjustSubtitleOffset(-500L) }) { Text("-0.5s") }
+                        Button(onClick = { onAdjustSubtitleOffset(500L) }) { Text("+0.5s") }
+                        if (subtitleOffsetMs != 0L) {
+                            Button(onClick = onResetSubtitleOffset) { Text("归零") }
+                        }
+                    }
+                }
+                if (subtitleStatusText.isNotBlank()) {
+                    Text("字幕状态：$subtitleStatusText", style = MaterialTheme.typography.bodySmall)
+                }
+                Text("当前引擎：${if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"} · $decoderStatus")
+                if (codecInfo.isNotBlank()) {
+                    Text("音视频编码：$codecInfo", style = MaterialTheme.typography.bodySmall)
+                }
                 Button(onClick = onDismiss) { Text("关闭") }
             }
         }

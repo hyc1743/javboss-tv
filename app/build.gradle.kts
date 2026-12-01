@@ -23,8 +23,8 @@ android {
         applicationId = "com.javboss.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 5
+        versionName = "0.4.0"
     }
 
     signingConfigs {
@@ -112,4 +112,7 @@ dependencies {
     // libVLC 负责 ExoPlayer 无法解码的格式；本地代理为它附加会话 Cookie。
     implementation(libs.libvlc.all)
     implementation(libs.nanohttpd)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

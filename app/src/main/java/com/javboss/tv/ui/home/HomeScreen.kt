@@ -5,14 +5,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -30,6 +34,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -37,14 +42,21 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import com.javboss.tv.JavBossApp
 import com.javboss.tv.data.api.dto.VideoDto
+import com.javboss.tv.ui.components.DirectoryPickerOverlay
+import com.javboss.tv.ui.components.FilterChip
+import com.javboss.tv.ui.components.FormatUtils
 import com.javboss.tv.ui.components.JavBossTopBar
 import com.javboss.tv.ui.components.SearchOverlay
+import com.javboss.tv.ui.components.SortChoice
+import com.javboss.tv.ui.components.SortPickerOverlay
+import com.javboss.tv.ui.components.VideoTagPickerOverlay
 import com.javboss.tv.ui.javlib.JavLibraryScreen
 
 @Composable
 fun HomeScreen(
-    onVideoClick: (Long, String?) -> Unit,
+    onVideoClick: (videoId: Long, code: String?, javId: Long, locationId: Long) -> Unit,
     onSessionExpired: () -> Unit,
     onLogout: () -> Unit,
     viewModel: HomeViewModel = viewModel(),
@@ -60,9 +72,13 @@ fun HomeScreen(
     // 默认 1 = 作品库
     var selectedTab by rememberSaveable { mutableIntStateOf(1) }
     var searchOpen by remember { mutableStateOf(false) }
+    var tagOpen by remember { mutableStateOf(false) }
+    var directoryOpen by remember { mutableStateOf(false) }
+    var sortOpen by remember { mutableStateOf(false) }
 
     // 详情页发起筛选请求时，确保首页切到作品库页签（请求由 JavLibraryScreen 应用）
-    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.javboss.tv.JavBossApp
+    val app = LocalContext.current.applicationContext as JavBossApp
+    val serverConfig = app.container.serverConfig.value
     val pendingFilter = app.container.pendingJavFilter.value
     LaunchedEffect(pendingFilter) {
         if (pendingFilter != null) selectedTab = 1
@@ -75,11 +91,40 @@ fun HomeScreen(
                     mainTab = 0,
                     onMainTabChange = { selectedTab = it },
                     onSearchClick = { searchOpen = true },
+                    randomActive = state.random,
+                    onRandomClick = viewModel::toggleRandom,
+                    directoryActive = state.directoryId != null,
+                    onDirectoryClick = { directoryOpen = true },
+                    hideJavActive = state.hideJav,
+                    onHideJavToggle = viewModel::toggleHideJav,
+                    tagActive = state.selectedTags.isNotEmpty(),
+                    onTagClick = { tagOpen = true },
+                    onSortClick = { sortOpen = true },
                     onLogout = onLogout,
                 )
+                if (state.directoryId != null || state.selectedTags.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.directoryId != null) {
+                            FilterChip(
+                                text = "目录：${state.directoryLabel} ✕",
+                                selected = true,
+                                onClick = { viewModel.selectDirectory(null, "") },
+                            )
+                        }
+                        if (state.selectedTags.isNotEmpty()) {
+                            FilterChip(
+                                text = "标签：${state.selectedTags.joinToString("/")} ✕",
+                                selected = true,
+                                onClick = viewModel::clearTags,
+                            )
+                        }
+                    }
+                }
                 VideoWall(
                     state = state,
                     viewModel = viewModel,
+                    preferZhTitle = serverConfig.titleTranslationEnabled,
                     onVideoClick = onVideoClick,
                 )
             }
@@ -96,9 +141,49 @@ fun HomeScreen(
         SearchOverlay(
             visible = searchOpen && selectedTab == 0,
             value = state.search,
-            placeholder = "搜索番号 / 标题 / 文件名",
+            placeholder = "搜索文件名",
             onValueChange = viewModel::onSearchChange,
             onDismiss = { searchOpen = false },
+        )
+
+        VideoTagPickerOverlay(
+            visible = tagOpen && selectedTab == 0,
+            tags = state.videoTags,
+            categories = state.videoTagCategories,
+            selectedNames = state.selectedTags,
+            onToggle = viewModel::toggleTag,
+            onClearAll = viewModel::clearTags,
+            onDismiss = { tagOpen = false },
+        )
+
+        DirectoryPickerOverlay(
+            visible = directoryOpen && selectedTab == 0,
+            directoryPaths = state.directoryPaths,
+            directories = state.directories,
+            selectedDirectoryId = state.directoryId,
+            selectedSubdirectory = state.subdirectory,
+            onSelect = viewModel::selectDirectory,
+            onDismiss = { directoryOpen = false },
+        )
+
+        val videoSortChoices = VideoSort.entries.map { s ->
+            val isCurrent = state.sort == s && !state.random
+            val asc = if (isCurrent) !state.sortAsc else s.defaultAsc
+            SortChoice(
+                label = "${s.label}：${if (asc) s.ascLabel else s.descLabel}",
+                value = if (asc) s.ascValue else s.descValue,
+                isCurrent = isCurrent,
+            )
+        }
+        SortPickerOverlay(
+            visible = sortOpen && selectedTab == 0,
+            title = "视频排序",
+            choices = videoSortChoices,
+            onPick = { value ->
+                val s = VideoSort.entries.first { value == it.ascValue || value == it.descValue }
+                viewModel.setSort(s, value == s.ascValue)
+            },
+            onDismiss = { sortOpen = false },
         )
     }
 }
@@ -107,7 +192,8 @@ fun HomeScreen(
 private fun VideoWall(
     state: HomeUiState,
     viewModel: HomeViewModel,
-    onVideoClick: (Long, String?) -> Unit,
+    preferZhTitle: Boolean,
+    onVideoClick: (Long, String?, Long, Long) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
     // 注意：必须在 derivedStateOf 内部读 viewModel.uiState（快照状态），
@@ -155,13 +241,19 @@ private fun VideoWall(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                itemsIndexed(state.videos, key = { _, v -> v.id }) { index, video ->
+                itemsIndexed(state.videos, key = { _, v -> v.uniqueKey }) { index, video ->
                     VideoCard(
                         video = video,
+                        preferZhTitle = preferZhTitle,
                         imageUrl = viewModel.thumbnailUrl(video.id),
                         onClick = {
                             viewModel.pendingFocusIndex = index
-                            onVideoClick(video.id, video.jav?.code)
+                            onVideoClick(
+                                video.id,
+                                video.jav?.code,
+                                video.jav?.id ?: video.javId ?: 0L,
+                                video.locationId,
+                            )
                         },
                         modifier = if (index == viewModel.pendingFocusIndex)
                             Modifier.focusRequester(focusRequester) else Modifier,
@@ -175,10 +267,14 @@ private fun VideoWall(
 @Composable
 private fun VideoCard(
     video: VideoDto,
+    preferZhTitle: Boolean,
     imageUrl: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val title = video.displayTitle(preferZhTitle)
+    val watchedText = FormatUtils.formatWatchTime(video.watchedMs)
+
     Card(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
@@ -186,12 +282,24 @@ private fun VideoCard(
         Box {
             AsyncImage(
                 model = imageUrl,
-                contentDescription = video.displayTitle,
+                contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f),
             )
+            if (watchedText.isNotEmpty()) {
+                Text(
+                    "已看 $watchedText",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
             // 底部渐变 + 标题
             Column(
                 modifier = Modifier
@@ -212,7 +320,7 @@ private fun VideoCard(
                     )
                 }
                 Text(
-                    video.displayTitle,
+                    title,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
