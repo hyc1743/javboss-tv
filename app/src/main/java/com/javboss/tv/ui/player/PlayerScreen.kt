@@ -3,6 +3,7 @@ package com.javboss.tv.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -14,10 +15,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -45,6 +54,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,16 +66,21 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.javboss.tv.data.EngineMode
+import com.javboss.tv.data.HlsResolution
+import com.javboss.tv.data.PlaybackSourceItem
+import com.javboss.tv.ui.components.FilterChip
 import kotlinx.coroutines.delay
 
 private const val SEEK_STEP_MS = 10_000L
 private const val SEEK_MAX_STEP_MS = 30_000L
-private const val CONTROLS_TIMEOUT_MS = 4_000L
+private const val CONTROLS_TIMEOUT_MS = 6_000L
 private const val WATCH_TIME_FLUSH_INTERVAL_MS = 10_000L
 
 /**
- * TV 统一播放页：一套自绘的遥控器控制层驱动 ExoPlayer 或 libVLC。
- * 适配 JavBoss v2.1.6+：支持 location_id 播放、观看时长会话上报、服务端字幕自动/手动获取与偏移调整。
+ * TV / 投影统一播放页（针对极米 Z6X 极简蓝牙遥控器深度优化）：
+ * - 全屏观影时：确认键=暂停/播放，左/右键=快退/快进，下键=呼出并聚焦控制栏，上键=直达播放设置（绕开极米 GMUI 拦截菜单键）
+ * - 控制栏展开时：左/右/确认键正常操作控制栏按钮，返回键先收起控制栏
+ * - 沉浸式全屏隐藏系统栏，保持纯黑背景降低投影暗室漏光
  */
 @Composable
 fun PlayerScreen(
@@ -85,13 +102,14 @@ fun PlayerScreen(
                 proxyUrl = viewModel::proxyUrl,
                 onPlayingChanged = viewModel::onPlayingStateChanged,
                 onFlushWatchTime = viewModel::flushWatchTime,
-                onSwitchToVlc = viewModel::switchToVlc,
+                onPlaybackError = viewModel::handlePlaybackError,
+                onSelectSource = viewModel::selectSource,
+                onSelectHlsResolution = viewModel::selectHlsResolution,
                 onEngineModeChange = viewModel::selectEngineMode,
                 onPersistSubtitleEnabled = viewModel::persistSubtitleEnabled,
                 onManualLoadSubtitle = { viewModel.loadServerSubtitle(manual = true) },
                 onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
                 onResetSubtitleOffset = viewModel::resetSubtitleOffset,
-                onAllSourcesFailed = { viewModel.failPlayback("所有播放源均播放失败") },
                 onBack = onBack,
             )
         }
@@ -105,50 +123,46 @@ private fun UnifiedTvPlayerStage(
     proxyUrl: (String) -> String,
     onPlayingChanged: (Boolean) -> Unit,
     onFlushWatchTime: () -> Unit,
-    onSwitchToVlc: (Long) -> Unit,
+    onPlaybackError: (Long) -> Unit,
+    onSelectSource: (Int, Long) -> Unit,
+    onSelectHlsResolution: (HlsResolution, Long) -> Unit,
     onEngineModeChange: (EngineMode, Long) -> Unit,
     onPersistSubtitleEnabled: (Boolean) -> Unit,
     onManualLoadSubtitle: () -> Unit,
     onAdjustSubtitleOffset: (Long, PlayerEngine) -> Unit,
     onResetSubtitleOffset: (PlayerEngine) -> Unit,
-    onAllSourcesFailed: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val urls = state.urls
-    val engineMode = state.engineMode
     val activeEngine = state.activeEngine
-    val autoFallback = engineMode == EngineMode.AUTO
-    val startPositionMs = state.fallbackPositionMs
+    val playUrl = state.activePlayUrl
 
     val context = LocalContext.current
     val engine = remember(activeEngine) {
         if (activeEngine == EngineMode.VLC) VlcPlayerEngine(context) else ExoPlayerEngine(context, cookieHeader)
     }
     var surfaceReady by remember(activeEngine) { mutableStateOf(activeEngine != EngineMode.VLC) }
-    var sourceIndex by remember(activeEngine) { mutableIntStateOf(0) }
-    var resumePositionMs by remember(activeEngine) { mutableLongStateOf(startPositionMs) }
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(0) }
     var durationMs by remember { mutableLongStateOf(0) }
     var subtitlesAvailable by remember { mutableStateOf(false) }
     var subtitlesEnabled by remember { mutableStateOf(state.subtitleEnabledDefault) }
-    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsVisible by remember { mutableStateOf(false) }
     var controlsVersion by remember { mutableIntStateOf(0) }
     var seekTargetMs by remember { mutableStateOf<Long?>(null) }
     var seekHintVersion by remember { mutableIntStateOf(0) }
+    var centerToast by remember { mutableStateOf<String?>(null) }
+    var centerToastVersion by remember { mutableIntStateOf(0) }
     var settingsVisible by remember { mutableStateOf(false) }
     var appliedSubtitleVersion by remember(activeEngine) { mutableIntStateOf(0) }
     val rootFocus = remember { FocusRequester() }
+    val controlsFocus = remember { FocusRequester() }
 
     DisposableEffect(activeEngine) {
         engine.onError = {
             onPlayingChanged(false)
             onFlushWatchTime()
-            resumePositionMs = engine.positionMs
-            if (sourceIndex + 1 < urls.size) sourceIndex += 1
-            else if (autoFallback && activeEngine != EngineMode.VLC) onSwitchToVlc(engine.positionMs)
-            else onAllSourcesFailed()
+            onPlaybackError(engine.positionMs)
         }
         onDispose {
             onPlayingChanged(false)
@@ -157,10 +171,19 @@ private fun UnifiedTvPlayerStage(
         }
     }
 
+    // 沉浸式全屏 + 屏幕常亮，隐藏极米 GMUI 状态栏/导航栏
     val activity = remember(context) { context.findActivity() }
     DisposableEffect(activity) {
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        insetsController?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        insetsController?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -175,22 +198,25 @@ private fun UnifiedTvPlayerStage(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     BackHandler {
-        if (settingsVisible) settingsVisible = false
-        else {
-            onPlayingChanged(false)
-            onFlushWatchTime()
-            engine.stop()
-            onBack()
+        when {
+            settingsVisible -> settingsVisible = false
+            controlsVisible -> controlsVisible = false
+            else -> {
+                onPlayingChanged(false)
+                onFlushWatchTime()
+                engine.stop()
+                onBack()
+            }
         }
     }
 
-    LaunchedEffect(urls, sourceIndex, activeEngine, surfaceReady) {
-        if (surfaceReady && sourceIndex < urls.size) {
+    LaunchedEffect(playUrl, state.playbackGeneration, activeEngine, surfaceReady) {
+        if (surfaceReady && !playUrl.isNullOrBlank()) {
             val initialSub = state.externalSubtitle
             if (initialSub != null) appliedSubtitleVersion = state.subtitleVersion
             engine.play(
-                url = if (activeEngine == EngineMode.VLC) proxyUrl(urls[sourceIndex]) else urls[sourceIndex],
-                startPositionMs = resumePositionMs,
+                url = if (activeEngine == EngineMode.VLC) proxyUrl(playUrl) else playUrl,
+                startPositionMs = state.fallbackPositionMs,
                 externalSubtitle = initialSub,
                 subtitlesEnabled = state.subtitleEnabledDefault,
             )
@@ -222,7 +248,6 @@ private fun UnifiedTvPlayerStage(
                 if (!playingNow) onFlushWatchTime()
                 lastPlaying = playingNow
             }
-            if (playingNow && positionMs > 0) resumePositionMs = positionMs
             delay(500)
         }
     }
@@ -237,34 +262,49 @@ private fun UnifiedTvPlayerStage(
     }
 
     LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
-    LaunchedEffect(controlsVersion, settingsVisible) {
+    LaunchedEffect(controlsVersion, controlsVisible, settingsVisible) {
         if (controlsVisible && !settingsVisible) {
             delay(CONTROLS_TIMEOUT_MS)
             controlsVisible = false
         }
     }
-    // 等控制条从组合树移除后再请求焦点；同一帧请求会仍落到即将消失的按钮。
+    // 控制栏出现时自动把遥控器焦点移到控制栏；收起后交回根视图
     LaunchedEffect(controlsVisible, settingsVisible) {
-        if (!controlsVisible && !settingsVisible) {
-            withFrameNanos { }
+        if (settingsVisible) return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        if (controlsVisible) {
+            runCatching { controlsFocus.requestFocus() }
+        } else {
             runCatching { rootFocus.requestFocus() }
         }
     }
-    // 以新的重复按键为准重置提示计时；松开遥控器约一秒后自动收起。
     LaunchedEffect(seekHintVersion) {
         if (seekTargetMs != null) {
             delay(900)
             seekTargetMs = null
         }
     }
+    LaunchedEffect(centerToastVersion) {
+        if (centerToast != null) {
+            delay(1_100)
+            centerToast = null
+        }
+    }
 
-    fun showControls() {
+    fun keepControlsAlive() {
         controlsVisible = true
         controlsVersion += 1
     }
-    fun togglePlayback() {
-        engine.setPlaying(!isPlaying)
-        showControls()
+    fun showToast(message: String) {
+        centerToast = message
+        centerToastVersion += 1
+    }
+    fun togglePlayback(showHudOnly: Boolean = false) {
+        val next = !isPlaying
+        engine.setPlaying(next)
+        if (showHudOnly) showToast(if (next) "▶ 继续播放" else "⏸ 已暂停")
+        else keepControlsAlive()
     }
     fun seekBy(direction: Long, repeat: Int) {
         val step = if (repeat == 0) SEEK_STEP_MS
@@ -274,24 +314,50 @@ private fun UnifiedTvPlayerStage(
         seekTargetMs = target
         seekHintVersion += 1
         engine.seekTo(target)
-        showControls()
+    }
+    fun openSettings() {
+        controlsVisible = false
+        settingsVisible = true
     }
 
-    // 让 Activity 的 dispatchKeyEvent 处理 AndroidView 吞掉的遥控器事件。
-    DisposableEffect(settingsVisible, isPlaying, positionMs, durationMs, seekTargetMs) {
-        val handler: (android.view.KeyEvent) -> Boolean = { event ->
-            if (settingsVisible || event.action != android.view.KeyEvent.ACTION_DOWN) {
+    // 仅在控制栏与设置弹窗均关闭时截获方向/确认键；
+    // 控制栏展开后让 Compose 焦点系统接管左右/确认键，使遥控器可以顺畅点击控制栏按钮！
+    DisposableEffect(settingsVisible, controlsVisible, isPlaying, positionMs, durationMs, seekTargetMs) {
+        val handler: (KeyEvent) -> Boolean = { event ->
+            if (settingsVisible || event.action != KeyEvent.ACTION_DOWN) {
                 false
-            } else when (event.keyCode) {
-                android.view.KeyEvent.KEYCODE_DPAD_CENTER,
-                android.view.KeyEvent.KEYCODE_ENTER,
-                android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> { togglePlayback(); true }
-                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> { seekBy(-1, event.repeatCount); true }
-                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> { seekBy(1, event.repeatCount); true }
-                android.view.KeyEvent.KEYCODE_DPAD_UP,
-                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> { showControls(); true }
-                android.view.KeyEvent.KEYCODE_MENU -> { settingsVisible = true; true }
-                else -> false
+            } else if (controlsVisible) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> { controlsVisible = false; true }
+                    KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> { openSettings(); true }
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { togglePlayback(); true }
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        // 刷新自动隐藏倒计时，但放行事件给控制栏焦点导航
+                        controlsVersion += 1
+                        false
+                    }
+                    else -> false
+                }
+            } else {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { togglePlayback(showHudOnly = true); true }
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> { engine.setPlaying(true); showToast("▶ 继续播放"); true }
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> { engine.setPlaying(false); showToast("⏸ 已暂停"); true }
+                    KeyEvent.KEYCODE_DPAD_LEFT,
+                    KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-1, event.repeatCount); true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(1, event.repeatCount); true }
+                    // 极米 Z6X 菜单键常被 GMUI 拦截，提供「上键直达设置 + 下键呼出控制栏」
+                    KeyEvent.KEYCODE_DPAD_UP -> { openSettings(); true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { keepControlsAlive(); true }
+                    KeyEvent.KEYCODE_MENU,
+                    KeyEvent.KEYCODE_INFO -> { openSettings(); true }
+                    else -> false
+                }
             }
         }
         PlayerRemoteControls.handler = handler
@@ -302,11 +368,11 @@ private fun UnifiedTvPlayerStage(
 
     Box(
         Modifier.fillMaxSize().focusRequester(rootFocus).focusablePlayerKeys(
-            settingsOpen = settingsVisible,
-            onTogglePlay = ::togglePlayback,
+            interceptKeys = !settingsVisible && !controlsVisible,
+            onTogglePlay = { togglePlayback(showHudOnly = true) },
             onSeek = ::seekBy,
-            onShowControls = ::showControls,
-            onShowSettings = { settingsVisible = true },
+            onOpenControls = ::keepControlsAlive,
+            onShowSettings = ::openSettings,
         ),
     ) {
         key(activeEngine) {
@@ -328,15 +394,33 @@ private fun UnifiedTvPlayerStage(
                 modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
             )
         }
-        if (isBuffering && !controlsVisible) Text("加载中…", modifier = Modifier.align(Alignment.Center))
+        if (isBuffering && !controlsVisible) {
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+            ) {
+                Text("缓冲中…", style = MaterialTheme.typography.titleMedium)
+            }
+        }
         seekTargetMs?.let { target ->
             Box(
                 Modifier
                     .align(Alignment.Center)
-                    .background(Color.Black.copy(alpha = 0.7f))
-                    .padding(horizontal = 34.dp, vertical = 18.dp),
+                    .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 36.dp, vertical = 18.dp),
             ) {
                 Text("${formatTime(target)} / ${formatTime(durationMs)}", style = MaterialTheme.typography.titleLarge)
+            }
+        } ?: centerToast?.let { toast ->
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 30.dp, vertical = 14.dp),
+            ) {
+                Text(toast, style = MaterialTheme.typography.titleLarge)
             }
         }
         if (controlsVisible) TvControls(
@@ -344,23 +428,43 @@ private fun UnifiedTvPlayerStage(
             positionMs = positionMs,
             durationMs = durationMs,
             activeEngine = activeEngine,
-            onTogglePlay = { engine.setPlaying(!isPlaying); showControls() },
-            onOpenSettings = { settingsVisible = true },
+            sourceBadge = state.activeSourceBadge,
+            subtitlesAvailable = subtitlesAvailable,
+            subtitlesEnabled = subtitlesEnabled,
+            primaryButtonFocus = controlsFocus,
+            onTogglePlay = { togglePlayback(showHudOnly = false) },
+            onToggleSubtitle = {
+                if (subtitlesAvailable) {
+                    val next = !subtitlesEnabled
+                    engine.setSubtitlesEnabled(next)
+                    onPersistSubtitleEnabled(next)
+                    keepControlsAlive()
+                } else {
+                    onManualLoadSubtitle()
+                    keepControlsAlive()
+                }
+            },
+            onOpenSettings = ::openSettings,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
     if (settingsVisible) TvPlayerSettingsDialog(
-        engineMode = engineMode,
+        engineMode = state.engineMode,
         activeEngine = activeEngine,
         decoderStatus = engine.decoderStatus,
         videoCodec = state.videoCodec,
         audioCodec = state.audioCodec,
+        sources = state.sources,
+        selectedSourceIndex = state.selectedSourceIndex,
+        hlsResolution = state.hlsResolution,
         subtitlesAvailable = subtitlesAvailable,
         subtitlesEnabled = subtitlesEnabled,
         subtitleStatusText = state.subtitleStatusText,
         subtitleLoading = state.subtitleLoading,
         subtitleOffsetMs = state.subtitleOffsetMs,
         onEngineModeChange = { mode -> settingsVisible = false; onEngineModeChange(mode, positionMs) },
+        onSelectSource = { idx -> settingsVisible = false; onSelectSource(idx, positionMs) },
+        onSelectHlsResolution = { res -> settingsVisible = false; onSelectHlsResolution(res, positionMs) },
         onSubtitleChange = { enabled ->
             engine.setSubtitlesEnabled(enabled)
             onPersistSubtitleEnabled(enabled)
@@ -373,18 +477,19 @@ private fun UnifiedTvPlayerStage(
 }
 
 private fun Modifier.focusablePlayerKeys(
-    settingsOpen: Boolean,
+    interceptKeys: Boolean,
     onTogglePlay: () -> Unit,
     onSeek: (Long, Int) -> Unit,
-    onShowControls: () -> Unit,
+    onOpenControls: () -> Unit,
     onShowSettings: () -> Unit,
 ): Modifier = onPreviewKeyEvent { event ->
-    if (settingsOpen || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+    if (!interceptKeys || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
     when (event.key) {
         ComposeKey.DirectionCenter, ComposeKey.Enter, ComposeKey.NumPadEnter -> { onTogglePlay(); true }
         ComposeKey.DirectionLeft -> { onSeek(-1, event.nativeKeyEvent.repeatCount); true }
         ComposeKey.DirectionRight -> { onSeek(1, event.nativeKeyEvent.repeatCount); true }
-        ComposeKey.DirectionUp, ComposeKey.DirectionDown -> { onShowControls(); true }
+        ComposeKey.DirectionUp -> { onShowSettings(); true }
+        ComposeKey.DirectionDown -> { onOpenControls(); true }
         ComposeKey.Menu -> { onShowSettings(); true }
         else -> false
     }
@@ -396,20 +501,75 @@ private fun TvControls(
     positionMs: Long,
     durationMs: Long,
     activeEngine: EngineMode,
+    sourceBadge: String,
+    subtitlesAvailable: Boolean,
+    subtitlesEnabled: Boolean,
+    primaryButtonFocus: FocusRequester,
     onTogglePlay: () -> Unit,
+    onToggleSubtitle: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier,
 ) {
-    Box(modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.78f))) {
-        Row(
-            Modifier.padding(horizontal = 32.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            Button(onClick = onTogglePlay) { Text(if (isPlaying) "暂停" else "播放") }
-            Text("${formatTime(positionMs)} / ${formatTime(durationMs)}", modifier = Modifier.weight(1f))
-            Text(if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer")
-            Button(onClick = onOpenSettings) { Text("播放设置") }
+    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    Box(
+        modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.84f))
+            .padding(horizontal = 44.dp, vertical = 18.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // 简洁高对比进度条（投影大屏远看清晰）
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White.copy(alpha = 0.22f)),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(progress)
+                        .background(Color(0xFFE94560)),
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Button(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.focusRequester(primaryButtonFocus),
+                ) {
+                    Text(if (isPlaying) "暂停" else "播放")
+                }
+                Text(
+                    "${formatTime(positionMs)} / ${formatTime(durationMs)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                val engineTag = if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"
+                Text(
+                    listOf(sourceBadge, engineTag).filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.75f),
+                )
+                Button(onClick = onToggleSubtitle) {
+                    Text(
+                        when {
+                            !subtitlesAvailable -> "搜字幕"
+                            subtitlesEnabled -> "字幕：开"
+                            else -> "字幕：关"
+                        }
+                    )
+                }
+                Button(onClick = onOpenSettings) { Text("播放设置") }
+            }
+            Text(
+                "遥控器提示：↑ 直达设置 · ↓ 控制栏 · ←/→ 快进退 · 确认 播放/暂停 · 返回 收起/退出",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.52f),
+            )
         }
     }
 }
@@ -421,12 +581,17 @@ private fun TvPlayerSettingsDialog(
     decoderStatus: String,
     videoCodec: String,
     audioCodec: String,
+    sources: List<PlaybackSourceItem>,
+    selectedSourceIndex: Int,
+    hlsResolution: HlsResolution,
     subtitlesAvailable: Boolean,
     subtitlesEnabled: Boolean,
     subtitleStatusText: String,
     subtitleLoading: Boolean,
     subtitleOffsetMs: Long,
     onEngineModeChange: (EngineMode) -> Unit,
+    onSelectSource: (Int) -> Unit,
+    onSelectHlsResolution: (HlsResolution) -> Unit,
     onSubtitleChange: (Boolean) -> Unit,
     onManualLoadSubtitle: () -> Unit,
     onAdjustSubtitleOffset: (Long) -> Unit,
@@ -438,18 +603,58 @@ private fun TvPlayerSettingsDialog(
     val offsetLabel = if (subtitleOffsetMs == 0L) "0.0s" else "%+.1fs".format(offsetSec)
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(modifier = Modifier.width(620.dp), shape = MaterialTheme.shapes.large) {
+        Surface(modifier = Modifier.width(680.dp).heightIn(max = 620.dp), shape = MaterialTheme.shapes.large) {
             Column(
-                Modifier.background(Color.Black.copy(alpha = 0.94f)).padding(28.dp),
+                Modifier
+                    .background(Color(0xF212121A))
+                    .padding(28.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("播放设置", style = MaterialTheme.typography.titleLarge)
-                EngineMode.entries.forEach { mode ->
-                    val prefix = if (mode == engineMode) "✓ " else ""
-                    Button(onClick = { onEngineModeChange(mode) }) {
-                        Text("$prefix${mode.label}　${mode.description}")
+
+                // 播放源（直连 / HLS 转码）
+                if (sources.size > 1) {
+                    Text("播放源（花屏/卡顿时可手动切换）", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        sources.forEachIndexed { idx, src ->
+                            FilterChip(
+                                text = src.label,
+                                selected = idx == selectedSourceIndex,
+                                onClick = { onSelectSource(idx) },
+                            )
+                        }
                     }
                 }
+
+                // HLS 转码清晰度（匹配极米 Z6X 原生 1080P）
+                if (sources.any { it.isHls }) {
+                    Text("HLS 转码清晰度", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HlsResolution.entries.forEach { res ->
+                            FilterChip(
+                                text = res.label,
+                                selected = res == hlsResolution,
+                                onClick = { onSelectHlsResolution(res) },
+                            )
+                        }
+                    }
+                }
+
+                // 解码引擎
+                Text("解码引擎", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    EngineMode.entries.forEach { mode ->
+                        FilterChip(
+                            text = mode.label,
+                            selected = mode == engineMode,
+                            onClick = { onEngineModeChange(mode) },
+                        )
+                    }
+                }
+
+                // 字幕控制
+                Text("字幕", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = { onSubtitleChange(!subtitlesEnabled) },
@@ -478,12 +683,16 @@ private fun TvPlayerSettingsDialog(
                     }
                 }
                 if (subtitleStatusText.isNotBlank()) {
-                    Text("字幕状态：$subtitleStatusText", style = MaterialTheme.typography.bodySmall)
+                    Text("字幕状态：$subtitleStatusText", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB8B8C8))
                 }
-                Text("当前引擎：${if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"} · $decoderStatus")
-                if (codecInfo.isNotBlank()) {
-                    Text("音视频编码：$codecInfo", style = MaterialTheme.typography.bodySmall)
-                }
+
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "当前引擎：${if (activeEngine == EngineMode.VLC) "libVLC" else "ExoPlayer"} · $decoderStatus" +
+                        if (codecInfo.isNotBlank()) " · 编码：$codecInfo" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFB8B8C8),
+                )
                 Button(onClick = onDismiss) { Text("关闭") }
             }
         }

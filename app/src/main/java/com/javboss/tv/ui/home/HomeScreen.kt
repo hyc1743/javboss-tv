@@ -1,6 +1,7 @@
 package com.javboss.tv.ui.home
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -42,6 +44,7 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.javboss.tv.JavBossApp
 import com.javboss.tv.data.api.dto.VideoDto
 import com.javboss.tv.ui.components.DirectoryPickerOverlay
@@ -86,7 +89,7 @@ fun HomeScreen(
 
     Box(Modifier.fillMaxSize()) {
         when (selectedTab) {
-            0 -> Column(Modifier.fillMaxSize().padding(horizontal = 40.dp, vertical = 16.dp)) {
+            0 -> Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 22.dp)) {
                 JavBossTopBar(
                     mainTab = 0,
                     onMainTabChange = { selectedTab = it },
@@ -234,11 +237,11 @@ private fun VideoWall(
                 }
             }
             LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
+                columns = GridCells.Fixed(4),
                 state = gridState,
-                contentPadding = PaddingValues(vertical = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(vertical = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 itemsIndexed(state.videos, key = { _, v -> v.uniqueKey }) { index, video ->
@@ -272,16 +275,30 @@ private fun VideoCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val title = video.displayTitle(preferZhTitle)
     val watchedText = FormatUtils.formatWatchTime(video.watchedMs)
+    var focused by remember { mutableStateOf(false) }
+    val imageModel = remember(imageUrl) {
+        ImageRequest.Builder(context)
+            .data(imageUrl)
+            .size(480, 270)
+            .build()
+    }
 
     Card(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (focused) Modifier.border(2.5.dp, Color.White, RoundedCornerShape(8.dp))
+                else Modifier
+            ),
     ) {
         Box {
             AsyncImage(
-                model = imageUrl,
+                model = imageModel,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

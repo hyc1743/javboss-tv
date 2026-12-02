@@ -42,9 +42,24 @@ data class IdolProfileFilter(
         get() = listOf(height, age, cup, bust, waist, hips).count { it != null }
 }
 
-/** 播放源解析结果（附带编解码器与 location_id，便于播放设置展示） */
+/** 单个播放源条目（支持在播放设置中手动切换直连 Direct / HLS 转码） */
+data class PlaybackSourceItem(
+    val kind: String,
+    val label: String,
+    val url: String,
+) {
+    val isHls: Boolean get() = kind.equals("hls", ignoreCase = true)
+
+    fun urlWithResolution(resolution: HlsResolution): String {
+        if (!isHls || resolution == HlsResolution.ORIGINAL) return url
+        val separator = if (url.contains("?")) "&" else "?"
+        return "${url}${separator}resolution=${resolution.queryValue}"
+    }
+}
+
+/** 播放源解析结果（附带编解码器与 location_id，便于播放设置展示与手动切源） */
 data class ResolvedPlayback(
-    val urls: List<String>,
+    val sources: List<PlaybackSourceItem>,
     val locationId: Long,
     val videoCodec: String,
     val audioCodec: String,
@@ -122,7 +137,18 @@ class VideoRepository(private val apiClient: ApiClient) {
         val streams = getStreams(id, locationId)
         val sorted = streams.sources.sortedByDescending { it.kind == streams.preferredKind }
         return ResolvedPlayback(
-            urls = sorted.map { apiClient.absoluteUrl(it.src) },
+            sources = sorted.map {
+                val displayLabel = when (it.kind.lowercase()) {
+                    "direct" -> "直连原画"
+                    "hls" -> "HLS 转码"
+                    else -> it.label.ifBlank { it.kind }
+                }
+                PlaybackSourceItem(
+                    kind = it.kind,
+                    label = displayLabel,
+                    url = apiClient.absoluteUrl(it.src),
+                )
+            },
             locationId = streams.locationId.takeIf { it > 0 } ?: locationId,
             videoCodec = streams.videoCodec,
             audioCodec = streams.audioCodec,

@@ -1,6 +1,7 @@
 package com.javboss.tv.ui.javlib
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -45,6 +47,7 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.javboss.tv.JavBossApp
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
@@ -105,7 +108,7 @@ fun JavLibraryScreen(
     val isIdols = state.subTab == JavSubTab.IDOLS
 
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 40.dp, vertical = 16.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 22.dp)) {
             JavBossTopBar(
                 mainTab = mainTab,
                 onMainTabChange = onMainTabChange,
@@ -399,11 +402,11 @@ private fun WorksContent(
                 }
             }
             LazyVerticalGrid(
-                columns = GridCells.Fixed(6),
+                columns = GridCells.Fixed(5),
                 state = gridState,
-                contentPadding = PaddingValues(vertical = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(vertical = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 itemsIndexed(state.items, key = { _, j -> j.id }) { index, jav ->
@@ -534,7 +537,7 @@ private fun <T> EntityGrid(
     pageReader: () -> EntityPage<T>,
     onLoadMore: () -> Unit,
     keyOf: (T) -> Any,
-    columns: Int = 6,
+    columns: Int = 5,
     itemContent: @Composable (T) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
@@ -579,13 +582,30 @@ private fun JavCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val ratingText = FormatUtils.formatRating(jav.favoriteRating)
     val watchText = FormatUtils.formatWatchTime(jav.watchedMs)
+    var focused by remember { mutableStateOf(false) }
+    val imageModel = remember(imageUrl) {
+        ImageRequest.Builder(context)
+            .data(imageUrl)
+            .size(360, 540)
+            .build()
+    }
 
-    Card(onClick = onClick, modifier = modifier.fillMaxWidth()) {
+    Card(
+        onClick = onClick,
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (focused) Modifier.border(2.5.dp, Color.White, RoundedCornerShape(8.dp))
+                else Modifier
+            ),
+    ) {
         Box {
             AsyncImage(
-                model = imageUrl,
+                model = imageModel,
                 contentDescription = jav.code,
                 contentScale = ContentScale.Crop,
                 alignment = FormatUtils.javCoverAlignment(jav.coverCropPosition),
@@ -672,18 +692,32 @@ private fun IdolCard(
     imageUrl: String?,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
     val name = idol.displayName(preferChinese)
     val metaSummary = buildList {
         add("${idol.workCount} 部")
         idol.heightCm?.takeIf { it > 0 }?.let { add("${it}cm") }
         FormatUtils.formatCup(idol.cup).takeIf { it.isNotEmpty() }?.let { add("${it}杯") }
     }.joinToString(" · ")
+    var focused by remember { mutableStateOf(false) }
+    val imageModel = remember(imageUrl) {
+        imageUrl?.let { ImageRequest.Builder(context).data(it).size(360, 540).build() }
+    }
 
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+    Card(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (focused) Modifier.border(2.5.dp, Color.White, RoundedCornerShape(8.dp))
+                else Modifier
+            ),
+    ) {
         Column {
-            if (imageUrl != null) {
+            if (imageModel != null) {
                 AsyncImage(
-                    model = imageUrl,
+                    model = imageModel,
                     contentDescription = name,
                     contentScale = ContentScale.Crop,
                     alignment = FormatUtils.idolCoverAlignment(idol.coverCropLeft),
@@ -729,11 +763,26 @@ private fun EntityCard(
     imageUrl: String?,
     onClick: () -> Unit,
 ) {
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+    val context = LocalContext.current
+    var focused by remember { mutableStateOf(false) }
+    val imageModel = remember(imageUrl) {
+        imageUrl?.let { ImageRequest.Builder(context).data(it).size(480, 270).build() }
+    }
+
+    Card(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (focused) Modifier.border(2.5.dp, Color.White, RoundedCornerShape(8.dp))
+                else Modifier
+            ),
+    ) {
         Column {
-            if (imageUrl != null) {
+            if (imageModel != null) {
                 AsyncImage(
-                    model = imageUrl,
+                    model = imageModel,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

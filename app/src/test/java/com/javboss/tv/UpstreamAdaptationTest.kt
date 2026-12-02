@@ -1,5 +1,7 @@
 package com.javboss.tv
 
+import com.javboss.tv.data.HlsResolution
+import com.javboss.tv.data.PlaybackSourceItem
 import com.javboss.tv.data.WatchReportResult
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
@@ -270,5 +272,29 @@ class UpstreamAdaptationTest {
         val idol = IdolDto(name = "Fallback", japaneseName = "桃乃木かな", chineseName = "桃乃木香奈")
         assertEquals("桃乃木香奈", idol.displayName(preferChinese = true))
         assertEquals("桃乃木かな", idol.displayName(preferChinese = false))
+    }
+
+    @Test
+    fun playbackSourceAppliesHlsResolutionOnlyToHlsStreams() {
+        val hlsWithQuery = PlaybackSourceItem("hls", "HLS 转码", "http://host/videos/9/stream.m3u8?location_id=2")
+        val hlsNoQuery = PlaybackSourceItem("hls", "HLS 转码", "http://host/videos/9/stream.m3u8")
+        val direct = PlaybackSourceItem("direct", "直连原画", "http://host/videos/9/stream?container=mp4")
+
+        assertEquals(
+            "http://host/videos/9/stream.m3u8?location_id=2&resolution=FULL_HD",
+            hlsWithQuery.urlWithResolution(HlsResolution.FULL_HD),
+        )
+        assertEquals(
+            "http://host/videos/9/stream.m3u8?resolution=STANDARD_HD",
+            hlsNoQuery.urlWithResolution(HlsResolution.STANDARD_HD),
+        )
+        assertEquals(
+            "http://host/videos/9/stream.m3u8?location_id=2",
+            hlsWithQuery.urlWithResolution(HlsResolution.ORIGINAL),
+        )
+        assertEquals(
+            "http://host/videos/9/stream?container=mp4",
+            direct.urlWithResolution(HlsResolution.FULL_HD),
+        )
     }
 }

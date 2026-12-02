@@ -1,11 +1,19 @@
 package com.javboss.tv
 
+import android.app.ActivityManager
 import android.app.Application
+import android.graphics.Bitmap
 import androidx.compose.runtime.mutableStateOf
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.allowHardware
+import coil3.request.bitmapConfig
+import coil3.request.crossfade
+import coil3.size.Precision
 import com.javboss.tv.data.AuthRepository
 import com.javboss.tv.data.SessionManager
 import com.javboss.tv.data.SettingsManager
@@ -15,6 +23,7 @@ import com.javboss.tv.data.api.SessionCookieJar
 import com.javboss.tv.data.api.dto.ServerConfig
 import com.javboss.tv.data.localproxy.AuthProxy
 import kotlinx.coroutines.runBlocking
+import okio.Path.Companion.toOkioPath
 
 /**
  * 详情页 → 作品库的筛选请求（点标签/演员/片商/系列回筛）。
@@ -69,11 +78,38 @@ class JavBossApp : Application(), SingletonImageLoader.Factory {
         }
     }
 
-    /** Coil 复用同一个 OkHttpClient，封面图请求自动带上登录 Cookie */
-    override fun newImageLoader(context: PlatformContext): ImageLoader =
-        ImageLoader.Builder(context)
+    /**
+     * Coil 复用同一个 OkHttpClient，封面图请求自动带上登录 Cookie。
+     * 针对极米 Z6X 等 1.5–2GB 内存 / 8–16GB 存储投影仪优化：
+     * - RGB_565 解码（不透明封面图内存减半）+ INEXACT 按需降采样
+     * - 内存缓存控制在 15%（低内存设备）~ 20%，磁盘缓存封顶 48MB
+     * - 关闭 crossfade 减少中低端 SoC 滚动掉帧
+     */
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        val am = getSystemService(ActivityManager::class.java)
+        val memInfo = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
+        val isLowRam = am?.isLowRamDevice == true || memInfo.totalMem in 1L..(2_600_000_000L)
+        val memCachePercent = if (isLowRam) 0.14 else 0.20
+
+        return ImageLoader.Builder(context)
             .components {
                 add(OkHttpNetworkFetcherFactory(callFactory = { container.apiClient.okHttpClient }))
             }
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, memCachePercent)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.resolve("coil_cache").toOkioPath())
+                    .maxSizeBytes(48L * 1024L * 1024L)
+                    .build()
+            }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .allowHardware(true)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
             .build()
+    }
 }

@@ -3,6 +3,8 @@
 package com.javboss.tv.ui.player
 
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -14,9 +16,12 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
@@ -64,6 +69,12 @@ interface PlayerEngine {
     fun release()
 }
 
+/**
+ * ExoPlayer 解码引擎，针对极米 Z6X（MStar/MTK SoC + 1.5–2GB RAM + 100寸 1080P DLP 投影）调优：
+ * - 开启 setEnableDecoderFallback(true)，硬件解码器遇到特殊编码自动回退，减少直接报错
+ * - 局域网低内存缓冲策略（上限 24s / 20MB），防止小内存投影仪 OOM 或快进卡顿
+ * - 投影大屏高对比度字幕样式（白字黑描边 + 半透明暗底 + 8% 底部留白避开梯形裁切）
+ */
 class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
     private val player: ExoPlayer
     private var subtitleEnabled = true
@@ -76,10 +87,29 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(mapOf("Cookie" to cookieHeader))
             .setUserAgent("JavBossTV/0.4")
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(20_000)
         // 使用 DefaultDataSource 包裹 httpFactory，同时支持带 Cookie 的 HTTP 流和本地缓存的 file:// 字幕文件
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        player = ExoPlayer.Builder(context)
+
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            .setEnableDecoderFallback(true)
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 10_000,
+                /* maxBufferMs = */ 24_000,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
+            )
+            .setTargetBufferBytes(20 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+
+        player = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
             .build()
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) = onError()
@@ -110,7 +140,26 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
     override val subtitlesEnabled get() = subtitleEnabled
 
     override fun createView(context: Context): View =
-        PlayerView(context).apply { useController = false; player = this@ExoPlayerEngine.player }
+        PlayerView(context).apply {
+            useController = false
+            player = this@ExoPlayerEngine.player
+            subtitleView?.apply {
+                setApplyEmbeddedStyles(false)
+                setApplyEmbeddedFontSizes(false)
+                setStyle(
+                    CaptionStyleCompat(
+                        AndroidColor.WHITE,
+                        AndroidColor.argb(145, 0, 0, 0),
+                        AndroidColor.TRANSPARENT,
+                        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                        AndroidColor.BLACK,
+                        Typeface.DEFAULT_BOLD,
+                    )
+                )
+                setFractionalTextSize(0.056f)
+                setBottomPaddingFraction(0.08f)
+            }
+        }
 
     override fun play(
         url: String,
@@ -171,9 +220,29 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
     override fun release() = player.release()
 }
 
+/**
+ * libVLC 兜底引擎，针对极米 Z6X 调优：
+ * - 关闭 SPDIF 音频直通（避免投影内置哈曼卡顿音响产生爆音或音画不同步）
+ * - 合理局域网缓存（1500ms）+ 多线程快速解码兜底
+ * - 启用 MediaCodec 硬解但不强制（setHWDecoderEnabled(true, false)），避免 MStar 芯片花屏/绿屏
+ * - 强制 UTF-8 字幕与粗描边大字号，保障百寸投影清晰度
+ */
 class VlcPlayerEngine(context: Context) : PlayerEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val libVlc = LibVLC(context, arrayListOf("--no-stats"))
+    private val libVlc = LibVLC(
+        context,
+        arrayListOf(
+            "--no-stats",
+            "--network-caching=1500",
+            "--file-caching=1000",
+            "--avcodec-fast",
+            "--avcodec-threads=0",
+            "--no-spdif",
+            "--subsdec-encoding=UTF-8",
+            "--freetype-rel-fontsize=18",
+            "--freetype-outline-thickness=4",
+        ),
+    )
     private val player = MediaPlayer(libVlc)
     private var pendingSeekMs = -1L
     private var pendingSubtitle: Pair<ExternalSubtitle, Boolean>? = null
@@ -222,7 +291,9 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
         pendingSeekMs = startPositionMs
         externalSubtitleAttached = false
         pendingSubtitle = externalSubtitle?.let { it to subtitlesEnabled }
-        val media = Media(libVlc, Uri.parse(url))
+        val media = Media(libVlc, Uri.parse(url)).apply {
+            setHWDecoderEnabled(true, false)
+        }
         player.media = media
         media.release()
         player.play()

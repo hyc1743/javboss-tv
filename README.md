@@ -56,7 +56,14 @@ navigation/NavGraph     Compose Navigation，login → home → detail → playe
 ```
 
 技术栈：Kotlin + Jetpack Compose（androidx.tv:tv-material）+ Media3 + Retrofit +
-kotlinx.serialization + Coil3 + DataStore。minSdk 26，compileSdk 35。
+kotlinx.serialization + Coil3 + DataStore。minSdk 23，compileSdk 35。
+
+### 投影仪专项优化（极米 Z6X 等）
+
+- **架构与系统兼容**：`minSdk 23` 覆盖 Android 6.0+ 全部固件；极米 Z6X（初代/NEW/Pro/第五代）默认运行 **32 位 GMUI/INUI 系统**，优先安装 `app-armeabi-v7a-release.apk`（若不确定则选 `universal`）。
+- **遥控器免菜单键操作**：极米系统常拦截物理菜单键，全屏播放时按 **`上键`** 直接打开播放设置，按 **`下键`** 呼出并聚焦控制栏（左右/确认操作按钮，返回键先收起），**`左/右键`** 快进退，**`确认键`** 暂停/播放。
+- **小内存/小存储与 1080P 画质**：Coil `RGB_565` 半内存解码 + 48MB 磁盘缓存封顶 + 局域网 20MB 缓冲上限；播放设置支持手动切换「直连原画 / HLS 转码」及 HLS 清晰度（默认 1080P 匹配 Z6X 原生分辨率，兼顾画质与流畅度）。
+- **投影大屏观感**：沉浸式全屏隐藏系统栏、白字黑描边大号字幕（底部 8% 留白避开梯形裁切）、作品库 5 列 / 视频墙 4 列 + 高亮白边焦点提示。
 
 ## 构建
 

@@ -8,6 +8,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.javboss.tv.JavBossApp
 import com.javboss.tv.data.EngineMode
+import com.javboss.tv.data.HlsResolution
+import com.javboss.tv.data.PlaybackSourceItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +19,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 data class PlayerUiState(
-    val urls: List<String> = emptyList(),
+    val sources: List<PlaybackSourceItem> = emptyList(),
+    val selectedSourceIndex: Int = 0,
+    val hlsResolution: HlsResolution = HlsResolution.FULL_HD,
+    val playbackGeneration: Int = 0,
     val locationId: Long = 0,
     val videoCodec: String = "",
     val audioCodec: String = "",
@@ -34,7 +39,19 @@ data class PlayerUiState(
     val subtitleSavedTrack: String = "",
     val subtitleStatusText: String = "",
     val subtitleLoading: Boolean = false,
-)
+) {
+    val activeSource: PlaybackSourceItem?
+        get() = sources.getOrNull(selectedSourceIndex)
+
+    val activePlayUrl: String?
+        get() = activeSource?.urlWithResolution(hlsResolution)
+
+    val activeSourceBadge: String
+        get() {
+            val src = activeSource ?: return ""
+            return if (src.isHls) "HLS ${hlsResolution.label.substringBefore("（")}" else src.label
+        }
+}
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val appContext = app
@@ -57,13 +74,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val resolved = container.videoRepository.resolvePlayback(videoId, locationId)
-                if (resolved.urls.isEmpty()) {
+                if (resolved.sources.isEmpty()) {
                     uiState = PlayerUiState(loading = false, error = "没有可用的播放源")
                 } else {
                     val mode = container.settings.engineMode
+                    val resolution = container.settings.hlsResolution
                     val activeEngine = if (mode == EngineMode.VLC) EngineMode.VLC else EngineMode.EXO
                     uiState = PlayerUiState(
-                        urls = resolved.urls,
+                        sources = resolved.sources,
+                        selectedSourceIndex = 0,
+                        hlsResolution = resolution,
+                        playbackGeneration = 1,
                         locationId = resolved.locationId,
                         videoCodec = resolved.videoCodec,
                         audioCodec = resolved.audioCodec,
@@ -81,6 +102,73 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 uiState = PlayerUiState(loading = false, error = e.message ?: "获取播放源失败")
             }
+        }
+    }
+
+    // ---------------- 播放源 / 画质 / 引擎切换 ----------------
+
+    fun selectSource(index: Int, positionMs: Long) {
+        if (index !in uiState.sources.indices) return
+        uiState = uiState.copy(
+            selectedSourceIndex = index,
+            fallbackPositionMs = positionMs,
+            playbackGeneration = uiState.playbackGeneration + 1,
+        )
+    }
+
+    fun selectHlsResolution(resolution: HlsResolution, positionMs: Long) {
+        viewModelScope.launch { container.settings.saveHlsResolution(resolution) }
+        val hlsIdx = uiState.sources.indexOfFirst { it.isHls }
+        val nextIndex = if (uiState.activeSource?.isHls == true) uiState.selectedSourceIndex
+        else if (hlsIdx >= 0) hlsIdx else uiState.selectedSourceIndex
+        uiState = uiState.copy(
+            hlsResolution = resolution,
+            selectedSourceIndex = nextIndex,
+            fallbackPositionMs = positionMs,
+            playbackGeneration = uiState.playbackGeneration + 1,
+        )
+    }
+
+    /** 自动容错：先切下一个播放源（直连 → HLS），全失败且 AUTO 模式则切 libVLC */
+    fun handlePlaybackError(positionMs: Long) {
+        val s = uiState
+        if (s.selectedSourceIndex + 1 < s.sources.size) {
+            uiState = s.copy(
+                selectedSourceIndex = s.selectedSourceIndex + 1,
+                fallbackPositionMs = positionMs,
+                playbackGeneration = s.playbackGeneration + 1,
+            )
+        } else if (s.engineMode == EngineMode.AUTO && s.activeEngine != EngineMode.VLC) {
+            switchToVlc(positionMs)
+        } else {
+            failPlayback("所有播放源均播放失败")
+        }
+    }
+
+    fun switchToVlc(startPositionMs: Long) {
+        uiState = uiState.copy(
+            activeEngine = EngineMode.VLC,
+            selectedSourceIndex = 0,
+            fallbackPositionMs = startPositionMs,
+            playbackGeneration = uiState.playbackGeneration + 1,
+            externalSubtitle = null,
+        )
+        loadServerSubtitle(manual = false, cacheOnly = true)
+    }
+
+    fun selectEngineMode(mode: EngineMode, positionMs: Long) {
+        viewModelScope.launch { container.settings.saveEngineMode(mode) }
+        val nextEngine = if (mode == EngineMode.VLC) EngineMode.VLC else EngineMode.EXO
+        val engineChanged = nextEngine != uiState.activeEngine
+        uiState = uiState.copy(
+            engineMode = mode,
+            activeEngine = nextEngine,
+            fallbackPositionMs = positionMs,
+            playbackGeneration = if (engineChanged) uiState.playbackGeneration + 1 else uiState.playbackGeneration,
+            externalSubtitle = if (engineChanged) null else uiState.externalSubtitle,
+        )
+        if (engineChanged) {
+            loadServerSubtitle(manual = false, cacheOnly = true)
         }
     }
 
@@ -129,7 +217,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     cacheOnly = cacheOnly,
                 )
                 if (resolved == null) {
-                    // 旧版服务端无字幕接口，静默隐藏状态
                     uiState = uiState.copy(subtitleLoading = false, subtitleStatusText = "")
                     return@launch
                 }
@@ -220,33 +307,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (uiState.activeEngine == EngineMode.VLC) {
                 engine.updateSubtitleOffset(offsetMs)
             } else if (uiState.externalSubtitle != null) {
-                // ExoPlayer 使用服务端偏移后的 VTT，重新从缓存取一次即可生效
                 loadServerSubtitle(manual = false, cacheOnly = true)
             }
-        }
-    }
-
-    fun switchToVlc(startPositionMs: Long) {
-        uiState = uiState.copy(
-            activeEngine = EngineMode.VLC,
-            fallbackPositionMs = startPositionMs,
-            externalSubtitle = null,
-        )
-        loadServerSubtitle(manual = false, cacheOnly = true)
-    }
-
-    fun selectEngineMode(mode: EngineMode, positionMs: Long) {
-        viewModelScope.launch { container.settings.saveEngineMode(mode) }
-        val nextEngine = if (mode == EngineMode.VLC) EngineMode.VLC else EngineMode.EXO
-        val engineChanged = nextEngine != uiState.activeEngine
-        uiState = uiState.copy(
-            engineMode = mode,
-            activeEngine = nextEngine,
-            fallbackPositionMs = positionMs,
-            externalSubtitle = if (engineChanged) null else uiState.externalSubtitle,
-        )
-        if (engineChanged) {
-            loadServerSubtitle(manual = false, cacheOnly = true)
         }
     }
 
