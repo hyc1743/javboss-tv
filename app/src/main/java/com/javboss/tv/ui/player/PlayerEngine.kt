@@ -14,6 +14,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -23,6 +25,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -113,6 +116,9 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
             .build()
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) = onError()
+            override fun onTracksChanged(tracks: Tracks) {
+                applyExternalSubtitleOverrideIfNeeded(tracks)
+            }
         })
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onVideoDecoderInitialized(
@@ -144,6 +150,8 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
             useController = false
             player = this@ExoPlayerEngine.player
             subtitleView?.apply {
+                visibility = View.VISIBLE
+                setViewType(SubtitleView.VIEW_TYPE_CANVAS)
                 setApplyEmbeddedStyles(false)
                 setApplyEmbeddedFontSizes(false)
                 setStyle(
@@ -169,6 +177,7 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
     ) {
         currentUrl = url
         currentExternalSubtitle = externalSubtitle
+        clearTextOverrides()
         setSubtitlesEnabled(subtitlesEnabled)
         player.setMediaItem(buildMediaItem(url, externalSubtitle), startPositionMs)
         player.prepare()
@@ -177,6 +186,7 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
 
     override fun attachExternalSubtitle(subtitle: ExternalSubtitle, enabled: Boolean) {
         currentExternalSubtitle = subtitle
+        clearTextOverrides()
         setSubtitlesEnabled(enabled)
         val url = currentUrl ?: return
         val wasPlaying = player.playWhenReady || player.isPlaying
@@ -193,15 +203,47 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
     private fun buildMediaItem(url: String, externalSubtitle: ExternalSubtitle?): MediaItem {
         val builder = MediaItem.Builder().setUri(url)
         if (externalSubtitle != null && externalSubtitle.file.exists()) {
+            // 始终标记 DEFAULT（显示/隐藏统一由 trackSelectionParameters 控制），
+            // 避免初始关闭字幕时 selectionFlags=0 导致后续开启字幕无法被 DefaultTrackSelector 选中
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(externalSubtitle.file))
+                .setId(EXTERNAL_SUBTITLE_ID)
                 .setMimeType(externalSubtitle.mimeType)
-                .setLanguage(externalSubtitle.language.ifBlank { "zh" })
+                .setLanguage(externalSubtitle.language.ifBlank { "zh-CN" })
                 .setLabel(externalSubtitle.label.ifBlank { "外挂字幕" })
-                .setSelectionFlags(if (subtitleEnabled) C.SELECTION_FLAG_DEFAULT else 0)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
             builder.setSubtitleConfigurations(listOf(subConfig))
         }
         return builder.build()
+    }
+
+    private fun clearTextOverrides() {
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+    }
+
+    private fun applyExternalSubtitleOverrideIfNeeded(tracks: Tracks) {
+        val ext = currentExternalSubtitle ?: return
+        if (!subtitleEnabled) return
+        val match = tracks.groups
+            .asSequence()
+            .filter { it.type == C.TRACK_TYPE_TEXT }
+            .flatMap { group ->
+                (0 until group.length).asSequence().mapNotNull { idx ->
+                    val format = group.getTrackFormat(idx)
+                    val idMatch = format.id?.contains(EXTERNAL_SUBTITLE_ID) == true
+                    val labelMatch = ext.label.isNotBlank() && format.label == ext.label
+                    if (idMatch || labelMatch) Triple(group, idx, group.isTrackSelected(idx)) else null
+                }
+            }
+            .firstOrNull() ?: return
+        if (!match.third) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(match.first.mediaTrackGroup, match.second))
+                .build()
+        }
     }
 
     override fun setPlaying(playing: Boolean) {
@@ -212,12 +254,34 @@ class ExoPlayerEngine(context: Context, cookieHeader: String) : PlayerEngine {
 
     override fun setSubtitlesEnabled(enabled: Boolean) {
         subtitleEnabled = enabled
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled).build()
+        val builder = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+            .setIgnoredTextSelectionFlags(0)
+            .setSelectUndeterminedTextLanguage(true)
+        if (enabled) {
+            // Android TV / 极米系统字幕开关默认关闭导致 preferredTextLanguages 为空，显式指定中文优先
+            val preferred = buildList {
+                currentExternalSubtitle?.language?.takeIf { it.isNotBlank() }?.let { add(it) }
+                add("zh-CN")
+                add("zh-TW")
+                add("zh")
+            }.distinct()
+            builder.setPreferredTextLanguages(*preferred.toTypedArray())
+        } else {
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        }
+        player.trackSelectionParameters = builder.build()
+        if (enabled && currentExternalSubtitle != null) {
+            applyExternalSubtitleOverrideIfNeeded(player.currentTracks)
+        }
     }
 
     override fun stop() = player.stop()
     override fun release() = player.release()
+
+    companion object {
+        private const val EXTERNAL_SUBTITLE_ID = "javboss:external"
+    }
 }
 
 /**
@@ -248,6 +312,8 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
     private var pendingSubtitle: Pair<ExternalSubtitle, Boolean>? = null
     private var lastSubtitleTrackId = -1
     private var externalSubtitleAttached = false
+    private var desiredSubtitleEnabled = true
+    private var currentSubtitleOffsetMs = 0L
     @Volatile private var buffering = false
     override var onError: () -> Unit = {}
 
@@ -264,6 +330,28 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
                         mainHandler.post { applyVlcSubtitle(sub, enabled) }
                     }
                 }
+                MediaPlayer.Event.ESAdded -> {
+                    if (event.esChangedType == IMedia.Track.Type.Text) {
+                        val addedId = event.esChangedID
+                        mainHandler.post {
+                            runCatching {
+                                if (currentSubtitleOffsetMs != 0L) {
+                                    player.spuDelay = currentSubtitleOffsetMs * 1000L
+                                }
+                                if (desiredSubtitleEnabled) {
+                                    if (player.spuTrack < 0) {
+                                        val targetId = addedId.takeIf { it >= 0 }
+                                            ?: player.spuTracks?.firstOrNull { it.id >= 0 }?.id
+                                        if (targetId != null) player.setSpuTrack(targetId)
+                                    }
+                                } else if (player.spuTrack >= 0) {
+                                    lastSubtitleTrackId = player.spuTrack
+                                    player.setSpuTrack(-1)
+                                }
+                            }
+                        }
+                    }
+                }
                 MediaPlayer.Event.Buffering -> buffering = event.buffering < 100f
                 MediaPlayer.Event.EncounteredError -> mainHandler.post { onError() }
                 else -> Unit
@@ -277,10 +365,12 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
     override val durationMs get() = player.length.coerceAtLeast(0)
     override val decoderStatus get() = "自动（MediaCodec 硬解优先）"
     override val subtitlesAvailable get() = externalSubtitleAttached || player.spuTracksCount > 0
-    override val subtitlesEnabled get() = player.spuTrack >= 0
+    override val subtitlesEnabled
+        get() = player.spuTrack >= 0 || (externalSubtitleAttached && desiredSubtitleEnabled && player.spuTracksCount == 0)
 
     override fun createView(context: Context): View =
-        VLCVideoLayout(context).also { player.attachViews(it, null, false, false) }
+        // 第 3 参数必须为 true，启用 libVLC 独立字幕渲染 Surface，否则 MediaCodec 硬解下外挂字幕完全不可见
+        VLCVideoLayout(context).also { player.attachViews(it, null, true, false) }
 
     override fun play(
         url: String,
@@ -290,6 +380,8 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
     ) {
         pendingSeekMs = startPositionMs
         externalSubtitleAttached = false
+        desiredSubtitleEnabled = subtitlesEnabled
+        currentSubtitleOffsetMs = externalSubtitle?.offsetMs ?: 0L
         pendingSubtitle = externalSubtitle?.let { it to subtitlesEnabled }
         val media = Media(libVlc, Uri.parse(url)).apply {
             setHWDecoderEnabled(true, false)
@@ -300,7 +392,11 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
     }
 
     override fun attachExternalSubtitle(subtitle: ExternalSubtitle, enabled: Boolean) {
-        if (player.isPlaying || player.media != null) {
+        desiredSubtitleEnabled = enabled
+        currentSubtitleOffsetMs = subtitle.offsetMs
+        // 仅在真正进入播放态后再调用 addSlave；若仅设置了 media 尚未 Playing，挂起等 Playing 事件再附加
+        if (player.isPlaying) {
+            pendingSubtitle = null
             applyVlcSubtitle(subtitle, enabled)
         } else {
             pendingSubtitle = subtitle to enabled
@@ -309,15 +405,22 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
 
     private fun applyVlcSubtitle(subtitle: ExternalSubtitle, enabled: Boolean) {
         if (!subtitle.file.exists()) return
-        runCatching {
+        val added = runCatching {
             player.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(subtitle.file), enabled)
-            player.spuDelay = subtitle.offsetMs * 1000L
+        }.getOrDefault(false)
+        if (added) {
             externalSubtitleAttached = true
-            if (!enabled) player.setSpuTrack(-1)
+            runCatching {
+                player.spuDelay = subtitle.offsetMs * 1000L
+                if (!enabled) player.setSpuTrack(-1)
+            }
+        } else {
+            pendingSubtitle = subtitle to enabled
         }
     }
 
     override fun updateSubtitleOffset(offsetMs: Long) {
+        currentSubtitleOffsetMs = offsetMs
         runCatching { player.spuDelay = offsetMs * 1000L }
     }
 
@@ -330,6 +433,7 @@ class VlcPlayerEngine(context: Context) : PlayerEngine {
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) {
+        desiredSubtitleEnabled = enabled
         if (enabled) {
             val track = player.spuTracks?.firstOrNull { it.id >= 0 }?.id
                 ?: lastSubtitleTrackId.takeIf { it >= 0 } ?: return

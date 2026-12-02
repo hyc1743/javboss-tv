@@ -24,8 +24,8 @@ android {
         // 下探到 Android 6.0 (API 23)，兼容初代极米 Z6X 等老款投影/盒子固件
         minSdk = 23
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.1"
+        versionCode = 7
+        versionName = "0.4.2"
     }
 
     signingConfigs {

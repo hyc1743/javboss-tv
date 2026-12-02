@@ -250,8 +250,8 @@ interface JavBossApi {
     suspend fun replaceJavFavoriteGroups(@Path("id") id: Long, @Body body: FavoriteSelectionRequest)
 }
 
-/** 登录态失效（服务端返回 401）时抛出，UI 层捕获后跳回登录页 */
-class AuthExpiredException : Exception("登录状态已失效")
+/** 登录态失效（服务端返回 401）时抛出，UI 层捕获后跳回登录页；继承 IOException 避免 OkHttp 异步拦截器异常崩溃 */
+class AuthExpiredException : java.io.IOException("登录状态已失效")
 
 class ApiException(val statusCode: Int, message: String) : Exception(message)
 
@@ -285,6 +285,7 @@ class ApiClient(
     /** 服务端字幕查找最长可能耗时 45-55 秒，单独放宽读超时而不影响普通请求 */
     private val subtitleOkHttpClient: OkHttpClient = okHttpClient.newBuilder()
         .readTimeout(65, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
     @Volatile

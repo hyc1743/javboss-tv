@@ -153,6 +153,7 @@ private fun UnifiedTvPlayerStage(
     var seekHintVersion by remember { mutableIntStateOf(0) }
     var centerToast by remember { mutableStateOf<String?>(null) }
     var centerToastVersion by remember { mutableIntStateOf(0) }
+    var subtitleBanner by remember { mutableStateOf<String?>(null) }
     var settingsVisible by remember { mutableStateOf(false) }
     var appliedSubtitleVersion by remember(activeEngine) { mutableIntStateOf(0) }
     val rootFocus = remember { FocusRequester() }
@@ -291,6 +292,17 @@ private fun UnifiedTvPlayerStage(
             centerToast = null
         }
     }
+    // 顶部字幕状态提示条：手动搜索时持续展示，结果或失败提示停留 3.8 秒便于百寸投影阅读
+    LaunchedEffect(state.subtitleToastVersion, state.subtitleLoading) {
+        val msg = state.subtitleToastMessage
+        if (state.subtitleToastVersion > 0 && !msg.isNullOrBlank()) {
+            subtitleBanner = msg
+            if (!state.subtitleLoading) {
+                delay(3_800)
+                if (subtitleBanner == msg) subtitleBanner = null
+            }
+        }
+    }
 
     fun keepControlsAlive() {
         controlsVisible = true
@@ -382,13 +394,20 @@ private fun UnifiedTvPlayerStage(
                         view.isFocusable = false
                         view.isFocusableInTouchMode = false
                         (view as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                        if (activeEngine == EngineMode.VLC) findSurfaceView(view)?.holder?.addCallback(
-                            object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
-                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-                                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+                        if (activeEngine == EngineMode.VLC) {
+                            val videoSurface = view.findViewById<SurfaceView>(org.videolan.R.id.surface_video)
+                                ?: findSurfaceView(view)
+                            if (videoSurface?.holder?.surface?.isValid == true) {
+                                surfaceReady = true
                             }
-                        )
+                            videoSurface?.holder?.addCallback(
+                                object : SurfaceHolder.Callback {
+                                    override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true }
+                                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                                    override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+                                }
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxSize().focusProperties { canFocus = false },
@@ -423,6 +442,25 @@ private fun UnifiedTvPlayerStage(
                 Text(toast, style = MaterialTheme.typography.titleLarge)
             }
         }
+        subtitleBanner?.takeIf { !settingsVisible }?.let { banner ->
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 28.dp, start = 48.dp, end = 48.dp)
+                    .background(Color.Black.copy(alpha = 0.82f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    text = banner,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = when {
+                        state.subtitleLoading -> Color.White
+                        state.subtitleIsError -> Color(0xFFFF9E99)
+                        else -> Color(0xFFA5F0BE)
+                    },
+                )
+            }
+        }
         if (controlsVisible) TvControls(
             isPlaying = isPlaying,
             positionMs = positionMs,
@@ -431,6 +469,9 @@ private fun UnifiedTvPlayerStage(
             sourceBadge = state.activeSourceBadge,
             subtitlesAvailable = subtitlesAvailable,
             subtitlesEnabled = subtitlesEnabled,
+            subtitleLoading = state.subtitleLoading,
+            subtitleStatusText = state.subtitleStatusText,
+            subtitleIsError = state.subtitleIsError,
             primaryButtonFocus = controlsFocus,
             onTogglePlay = { togglePlayback(showHudOnly = false) },
             onToggleSubtitle = {
@@ -440,7 +481,7 @@ private fun UnifiedTvPlayerStage(
                     onPersistSubtitleEnabled(next)
                     keepControlsAlive()
                 } else {
-                    onManualLoadSubtitle()
+                    if (!state.subtitleLoading) onManualLoadSubtitle()
                     keepControlsAlive()
                 }
             },
@@ -461,6 +502,7 @@ private fun UnifiedTvPlayerStage(
         subtitlesEnabled = subtitlesEnabled,
         subtitleStatusText = state.subtitleStatusText,
         subtitleLoading = state.subtitleLoading,
+        subtitleIsError = state.subtitleIsError,
         subtitleOffsetMs = state.subtitleOffsetMs,
         onEngineModeChange = { mode -> settingsVisible = false; onEngineModeChange(mode, positionMs) },
         onSelectSource = { idx -> settingsVisible = false; onSelectSource(idx, positionMs) },
@@ -504,6 +546,9 @@ private fun TvControls(
     sourceBadge: String,
     subtitlesAvailable: Boolean,
     subtitlesEnabled: Boolean,
+    subtitleLoading: Boolean,
+    subtitleStatusText: String,
+    subtitleIsError: Boolean,
     primaryButtonFocus: FocusRequester,
     onTogglePlay: () -> Unit,
     onToggleSubtitle: () -> Unit,
@@ -557,6 +602,7 @@ private fun TvControls(
                 Button(onClick = onToggleSubtitle) {
                     Text(
                         when {
+                            subtitleLoading -> "搜索中…"
                             !subtitlesAvailable -> "搜字幕"
                             subtitlesEnabled -> "字幕：开"
                             else -> "字幕：关"
@@ -564,6 +610,18 @@ private fun TvControls(
                     )
                 }
                 Button(onClick = onOpenSettings) { Text("播放设置") }
+            }
+            if (subtitleStatusText.isNotBlank()) {
+                Text(
+                    "字幕状态：$subtitleStatusText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when {
+                        subtitleLoading -> Color.White
+                        subtitleIsError -> Color(0xFFFF9E99)
+                        subtitleStatusText.startsWith("已加载") -> Color(0xFFA5F0BE)
+                        else -> Color.White.copy(alpha = 0.78f)
+                    },
+                )
             }
             Text(
                 "遥控器提示：↑ 直达设置 · ↓ 控制栏 · ←/→ 快进退 · 确认 播放/暂停 · 返回 收起/退出",
@@ -588,6 +646,7 @@ private fun TvPlayerSettingsDialog(
     subtitlesEnabled: Boolean,
     subtitleStatusText: String,
     subtitleLoading: Boolean,
+    subtitleIsError: Boolean,
     subtitleOffsetMs: Long,
     onEngineModeChange: (EngineMode) -> Unit,
     onSelectSource: (Int) -> Unit,
@@ -601,6 +660,17 @@ private fun TvPlayerSettingsDialog(
     val codecInfo = listOf(videoCodec, audioCodec).filter { it.isNotBlank() }.joinToString(" / ")
     val offsetSec = subtitleOffsetMs / 1000.0
     val offsetLabel = if (subtitleOffsetMs == 0L) "0.0s" else "%+.1fs".format(offsetSec)
+    val initialFocus = remember { FocusRequester() }
+    val firstSection = when {
+        sources.size > 1 -> 0
+        sources.any { it.isHls } -> 1
+        else -> 2
+    }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { initialFocus.requestFocus() }
+    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(modifier = Modifier.width(680.dp).heightIn(max = 620.dp), shape = MaterialTheme.shapes.large) {
@@ -622,6 +692,7 @@ private fun TvPlayerSettingsDialog(
                                 text = src.label,
                                 selected = idx == selectedSourceIndex,
                                 onClick = { onSelectSource(idx) },
+                                modifier = if (firstSection == 0 && idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
                             )
                         }
                     }
@@ -631,11 +702,12 @@ private fun TvPlayerSettingsDialog(
                 if (sources.any { it.isHls }) {
                     Text("HLS 转码清晰度", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        HlsResolution.entries.forEach { res ->
+                        HlsResolution.entries.forEachIndexed { idx, res ->
                             FilterChip(
                                 text = res.label,
                                 selected = res == hlsResolution,
                                 onClick = { onSelectHlsResolution(res) },
+                                modifier = if (firstSection == 1 && idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
                             )
                         }
                     }
@@ -644,46 +716,56 @@ private fun TvPlayerSettingsDialog(
                 // 解码引擎
                 Text("解码引擎", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EngineMode.entries.forEach { mode ->
+                    EngineMode.entries.forEachIndexed { idx, mode ->
                         FilterChip(
                             text = mode.label,
                             selected = mode == engineMode,
                             onClick = { onEngineModeChange(mode) },
+                            modifier = if (firstSection == 2 && idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
                         )
                     }
                 }
 
-                // 字幕控制
+                // 字幕控制：搜索/下载放在最左侧且始终保持可聚焦，避免遥控器向下跳过或点击后失焦
                 Text("字幕", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8C8))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { onSubtitleChange(!subtitlesEnabled) },
-                        enabled = subtitlesAvailable,
-                    ) {
-                        Text(if (subtitlesAvailable) "字幕：${if (subtitlesEnabled) "开启" else "关闭"}" else "无可用字幕")
-                    }
-                    Button(
-                        onClick = onManualLoadSubtitle,
-                        enabled = !subtitleLoading,
-                    ) {
-                        Text(if (subtitleLoading) "搜索中…" else "搜索/下载字幕")
+                    FilterChip(
+                        text = if (subtitleLoading) "正在搜索字幕…" else "搜索/下载字幕",
+                        selected = subtitleLoading,
+                        onClick = { if (!subtitleLoading) onManualLoadSubtitle() },
+                    )
+                    if (subtitlesAvailable) {
+                        FilterChip(
+                            text = if (subtitlesEnabled) "字幕：开启" else "字幕：关闭",
+                            selected = subtitlesEnabled,
+                            onClick = { onSubtitleChange(!subtitlesEnabled) },
+                        )
                     }
                 }
                 if (subtitlesAvailable) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text("字幕偏移：$offsetLabel")
-                        Button(onClick = { onAdjustSubtitleOffset(-500L) }) { Text("-0.5s") }
-                        Button(onClick = { onAdjustSubtitleOffset(500L) }) { Text("+0.5s") }
+                        Text("字幕偏移：$offsetLabel", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD8D8E6))
+                        FilterChip(text = "-0.5s", selected = false, onClick = { onAdjustSubtitleOffset(-500L) })
+                        FilterChip(text = "+0.5s", selected = false, onClick = { onAdjustSubtitleOffset(500L) })
                         if (subtitleOffsetMs != 0L) {
-                            Button(onClick = onResetSubtitleOffset) { Text("归零") }
+                            FilterChip(text = "归零", selected = false, onClick = onResetSubtitleOffset)
                         }
                     }
                 }
                 if (subtitleStatusText.isNotBlank()) {
-                    Text("字幕状态：$subtitleStatusText", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB8B8C8))
+                    Text(
+                        "字幕状态：$subtitleStatusText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            subtitleLoading -> Color.White
+                            subtitleIsError -> Color(0xFFFF9E99)
+                            subtitleStatusText.startsWith("已加载") -> Color(0xFFA5F0BE)
+                            else -> Color(0xFFB8B8C8)
+                        },
+                    )
                 }
 
                 Spacer(Modifier.height(4.dp))
@@ -693,7 +775,7 @@ private fun TvPlayerSettingsDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFB8B8C8),
                 )
-                Button(onClick = onDismiss) { Text("关闭") }
+                FilterChip(text = "关闭设置", selected = false, onClick = onDismiss)
             }
         }
     }

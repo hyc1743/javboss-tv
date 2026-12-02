@@ -1,6 +1,7 @@
 package com.javboss.tv.data
 
 import com.javboss.tv.data.api.ApiClient
+import com.javboss.tv.data.api.ApiException
 import com.javboss.tv.data.api.dto.CreateFavoriteGroupRequest
 import com.javboss.tv.data.api.dto.FavoriteSelectionRequest
 import com.javboss.tv.data.api.dto.IdolListResponse
@@ -85,7 +86,19 @@ data class ResolvedSubtitle(
     val offsetMs: Long = 0,
     val savedTrack: String = "",
     val downloaded: Boolean = false,
-)
+    val errorMessage: String = "",
+) {
+    companion object {
+        const val STATUS_READY = "ready"
+        const val STATUS_EXISTING = "existing"
+        const val STATUS_DISABLED = "disabled"
+        const val STATUS_NOT_FOUND = "not_found"
+        const val STATUS_AMBIGUOUS = "ambiguous"
+        const val STATUS_UNSUPPORTED = "unsupported"
+        const val STATUS_LOCATION_NOT_FOUND = "location_not_found"
+        const val STATUS_INVALID_RESPONSE = "invalid_response"
+    }
+}
 
 class VideoRepository(private val apiClient: ApiClient) {
 
@@ -206,51 +219,153 @@ class VideoRepository(private val apiClient: ApiClient) {
         manual: Boolean = false,
         downloadOnly: Boolean = false,
         cacheOnly: Boolean = false,
-    ): ResolvedSubtitle? {
+    ): ResolvedSubtitle {
+        val safeLocationId = locationId.coerceAtLeast(0)
+        val first = requestSubtitleResolve(
+            videoId = videoId,
+            locationId = safeLocationId,
+            format = format,
+            manual = manual,
+            downloadOnly = downloadOnly,
+            cacheOnly = cacheOnly,
+        )
+        // 若传入的 location_id 失效（例如服务端重新扫描导致位置 ID 变更），自动降级用主位置重试一次
+        if (first.status == ResolvedSubtitle.STATUS_LOCATION_NOT_FOUND && safeLocationId > 0L) {
+            return requestSubtitleResolve(
+                videoId = videoId,
+                locationId = 0L,
+                format = format,
+                manual = manual,
+                downloadOnly = downloadOnly,
+                cacheOnly = cacheOnly,
+            )
+        }
+        return first
+    }
+
+    private suspend fun requestSubtitleResolve(
+        videoId: Long,
+        locationId: Long,
+        format: String,
+        manual: Boolean,
+        downloadOnly: Boolean,
+        cacheOnly: Boolean,
+    ): ResolvedSubtitle {
         val res = apiClient.subtitleApi().resolveSubtitle(
             id = videoId,
             body = SubtitleResolveRequest(
-                locationId = locationId.coerceAtLeast(0),
+                locationId = locationId,
                 format = format,
                 manual = manual,
                 downloadOnly = downloadOnly,
                 cacheOnly = cacheOnly,
             ),
         )
-        if (res.code() == 404) return null
-        val headers = res.headers()
-        val offsetMs = headers["X-Subtitle-Offset-Ms"]?.toLongOrNull() ?: 0L
-        val savedTrack = decodeHeader(headers["X-Subtitle-Track"])
-        if (res.code() == 204) {
-            return ResolvedSubtitle(
-                status = headers["X-Subtitle-Status"].orEmpty().ifBlank { "not_found" },
-                format = format,
-                offsetMs = offsetMs,
-                savedTrack = savedTrack,
-            )
+        val headersMap = buildMap<String, String> {
+            val h = res.headers()
+            for (i in 0 until h.size) {
+                put(h.name(i).lowercase(), h.value(i))
+            }
         }
-        if (!res.isSuccessful) {
-            throw IllegalStateException(apiClient.parseError(res.errorBody()?.string()))
-        }
-        val bytes = res.body()?.bytes() ?: return null
-        return ResolvedSubtitle(
-            status = headers["X-Subtitle-Status"].orEmpty().ifBlank { "ready" },
+        return parseSubtitleResolveResponse(
+            statusCode = res.code(),
+            headers = headersMap,
+            bodyBytes = if (res.isSuccessful) res.body()?.bytes() else null,
+            errorBody = if (!res.isSuccessful) res.errorBody()?.string() else null,
             format = format,
-            content = bytes,
-            key = decodeHeader(headers["X-Subtitle-Key"]),
-            language = headers["X-Subtitle-Language"].orEmpty(),
-            source = headers["X-Subtitle-Source"].orEmpty(),
-            filename = decodeHeader(headers["X-Subtitle-Filename"]),
-            offsetMs = offsetMs,
-            savedTrack = savedTrack,
-            downloaded = headers["X-Subtitle-Downloaded"].equals("true", ignoreCase = true),
+            parseError = apiClient::parseError,
         )
     }
 
-    private fun decodeHeader(raw: String?): String =
-        raw?.takeIf { it.isNotBlank() }?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }.orEmpty()
+    companion object {
+        /** Go url.PathEscape 会保留 '+'，Java URLDecoder.decode 默认把 '+' 变空格，先转义为 %2B */
+        internal fun decodePathHeader(raw: String?): String =
+            raw?.takeIf { it.isNotBlank() }?.let {
+                runCatching { URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.getOrDefault(it)
+            }.orEmpty()
+
+        internal fun isVideoLocationNotFound(rawError: String?, parsedError: String): Boolean {
+            val combined = "${rawError.orEmpty()} $parsedError".lowercase()
+            return combined.contains("视频位置不存在") || combined.contains("video location not found")
+        }
+
+        internal fun isValidSubtitlePayload(format: String, contentType: String?, bytes: ByteArray?): Boolean {
+            if (bytes == null || bytes.isEmpty()) return false
+            val lowerType = contentType.orEmpty().lowercase()
+            if (lowerType.startsWith("text/html") || lowerType.startsWith("application/json")) return false
+            val text = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            if (text.isEmpty()) return false
+            val lowerPrefix = text.take(32).lowercase()
+            if (lowerPrefix.startsWith("<!doctype") || lowerPrefix.startsWith("<html") || lowerPrefix.startsWith("{")) {
+                return false
+            }
+            return if (format.equals("vtt", ignoreCase = true)) {
+                text.startsWith("WEBVTT")
+            } else {
+                text.contains("-->")
+            }
+        }
+
+        internal fun parseSubtitleResolveResponse(
+            statusCode: Int,
+            headers: Map<String, String>,
+            bodyBytes: ByteArray?,
+            errorBody: String?,
+            format: String,
+            parseError: (String?) -> String,
+        ): ResolvedSubtitle {
+            val offsetMs = headers["x-subtitle-offset-ms"]?.toLongOrNull() ?: 0L
+            val savedTrack = decodePathHeader(headers["x-subtitle-track"])
+            if (statusCode == 404) {
+                val parsed = parseError(errorBody)
+                return if (isVideoLocationNotFound(errorBody, parsed)) {
+                    ResolvedSubtitle(
+                        status = ResolvedSubtitle.STATUS_LOCATION_NOT_FOUND,
+                        format = format,
+                        errorMessage = parsed.ifBlank { "视频位置不存在" },
+                    )
+                } else {
+                    ResolvedSubtitle(
+                        status = ResolvedSubtitle.STATUS_UNSUPPORTED,
+                        format = format,
+                        errorMessage = "服务端不支持字幕接口（请升级 JavBoss 至 v2.1.6+）",
+                    )
+                }
+            }
+            if (statusCode == 204) {
+                return ResolvedSubtitle(
+                    status = headers["x-subtitle-status"].orEmpty().ifBlank { ResolvedSubtitle.STATUS_NOT_FOUND },
+                    format = format,
+                    offsetMs = offsetMs,
+                    savedTrack = savedTrack,
+                )
+            }
+            if (statusCode !in 200..299) {
+                throw ApiException(statusCode, parseError(errorBody))
+            }
+            if (!isValidSubtitlePayload(format, headers["content-type"], bodyBytes)) {
+                return ResolvedSubtitle(
+                    status = ResolvedSubtitle.STATUS_INVALID_RESPONSE,
+                    format = format,
+                    offsetMs = offsetMs,
+                    savedTrack = savedTrack,
+                    errorMessage = "服务端返回的字幕内容无效（请确认 JavBoss 版本 ≥ v2.1.6 且未被反代拦截）",
+                )
+            }
+            return ResolvedSubtitle(
+                status = headers["x-subtitle-status"].orEmpty().ifBlank { ResolvedSubtitle.STATUS_READY },
+                format = format,
+                content = bodyBytes,
+                key = decodePathHeader(headers["x-subtitle-key"]),
+                language = headers["x-subtitle-language"].orEmpty(),
+                source = headers["x-subtitle-source"].orEmpty(),
+                filename = decodePathHeader(headers["x-subtitle-filename"]),
+                offsetMs = offsetMs,
+                savedTrack = savedTrack,
+                downloaded = headers["x-subtitle-downloaded"].equals("true", ignoreCase = true),
+            )
+        }
+    }
 
     // ---- JAV 作品库 ----
 

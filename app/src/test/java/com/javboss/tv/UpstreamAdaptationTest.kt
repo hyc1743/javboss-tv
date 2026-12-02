@@ -2,7 +2,11 @@ package com.javboss.tv
 
 import com.javboss.tv.data.HlsResolution
 import com.javboss.tv.data.PlaybackSourceItem
+import com.javboss.tv.data.ResolvedSubtitle
+import com.javboss.tv.data.VideoRepository
 import com.javboss.tv.data.WatchReportResult
+import com.javboss.tv.data.api.ApiException
+import com.javboss.tv.data.api.dto.ApiErrorResponse
 import com.javboss.tv.data.api.dto.IdolDto
 import com.javboss.tv.data.api.dto.JavDto
 import com.javboss.tv.data.api.dto.JavFilterOptionsResponse
@@ -296,5 +300,106 @@ class UpstreamAdaptationTest {
             "http://host/videos/9/stream?container=mp4",
             direct.urlWithResolution(HlsResolution.FULL_HD),
         )
+    }
+
+    @Test
+    fun subtitleResolveParsingHandlesVttSrtHeaders404AndErrors() {
+        val parseError: (String?) -> String = { body ->
+            body?.let { runCatching { json.decodeFromString<ApiErrorResponse>(it).displayMessage }.getOrNull() }
+                ?: "请求失败"
+        }
+
+        // 1. 200 VTT + Go PathEscape '+' 保留
+        val vttBytes = "\uFEFFWEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\n你好\n\n".toByteArray()
+        val okVtt = VideoRepository.parseSubtitleResolveResponse(
+            statusCode = 200,
+            headers = mapOf(
+                "content-type" to "text/vtt; charset=utf-8",
+                "x-subtitle-status" to "ready",
+                "x-subtitle-key" to "download:zh-CN",
+                "x-subtitle-language" to "zh-CN",
+                "x-subtitle-source" to "download",
+                "x-subtitle-filename" to "ABC-123+zh%20CN.srt",
+                "x-subtitle-offset-ms" to "-500",
+                "x-subtitle-downloaded" to "true",
+            ),
+            bodyBytes = vttBytes,
+            errorBody = null,
+            format = "vtt",
+            parseError = parseError,
+        )
+        assertEquals(ResolvedSubtitle.STATUS_READY, okVtt.status)
+        assertEquals("ABC-123+zh CN.srt", okVtt.filename)
+        assertEquals(-500L, okVtt.offsetMs)
+        assertTrue(okVtt.downloaded)
+        assertTrue(okVtt.content?.isNotEmpty() == true)
+
+        // 2. 200 HTML（反代拦截/旧版前端兜底）应拒绝而非写入坏字幕
+        val badHtml = VideoRepository.parseSubtitleResolveResponse(
+            statusCode = 200,
+            headers = mapOf("content-type" to "text/html; charset=utf-8"),
+            bodyBytes = "<!doctype html><html></html>".toByteArray(),
+            errorBody = null,
+            format = "vtt",
+            parseError = parseError,
+        )
+        assertEquals(ResolvedSubtitle.STATUS_INVALID_RESPONSE, badHtml.status)
+        assertNull(badHtml.content)
+
+        // 3. 204 状态透传
+        val noContent = VideoRepository.parseSubtitleResolveResponse(
+            statusCode = 204,
+            headers = mapOf(
+                "x-subtitle-status" to "not_found",
+                "x-subtitle-offset-ms" to "1500",
+                "x-subtitle-track" to "off",
+            ),
+            bodyBytes = null,
+            errorBody = null,
+            format = "vtt",
+            parseError = parseError,
+        )
+        assertEquals(ResolvedSubtitle.STATUS_NOT_FOUND, noContent.status)
+        assertEquals(1500L, noContent.offsetMs)
+        assertEquals("off", noContent.savedTrack)
+
+        // 4. 404 区分旧版服务端（接口不存在）与位置失效（视频位置不存在）
+        val legacyServer = VideoRepository.parseSubtitleResolveResponse(
+            statusCode = 404,
+            headers = emptyMap(),
+            bodyBytes = null,
+            errorBody = """{"error_zh":"接口不存在","error_en":"API endpoint was not found"}""",
+            format = "vtt",
+            parseError = parseError,
+        )
+        assertEquals(ResolvedSubtitle.STATUS_UNSUPPORTED, legacyServer.status)
+        assertTrue(legacyServer.errorMessage.contains("v2.1.6"))
+
+        val missingLocation = VideoRepository.parseSubtitleResolveResponse(
+            statusCode = 404,
+            headers = emptyMap(),
+            bodyBytes = null,
+            errorBody = """{"error_zh":"视频位置不存在","error_en":"Video location not found"}""",
+            format = "vtt",
+            parseError = parseError,
+        )
+        assertEquals(ResolvedSubtitle.STATUS_LOCATION_NOT_FOUND, missingLocation.status)
+
+        // 5. 502 抛出带状态码的 ApiException
+        var caught: ApiException? = null
+        try {
+            VideoRepository.parseSubtitleResolveResponse(
+                statusCode = 502,
+                headers = emptyMap(),
+                bodyBytes = null,
+                errorBody = """{"error_zh":"获取字幕失败，可稍后重试","error_en":"Could not fetch subtitles"}""",
+                format = "vtt",
+                parseError = parseError,
+            )
+        } catch (e: ApiException) {
+            caught = e
+        }
+        assertEquals(502, caught?.statusCode)
+        assertEquals("获取字幕失败，可稍后重试", caught?.message)
     }
 }
